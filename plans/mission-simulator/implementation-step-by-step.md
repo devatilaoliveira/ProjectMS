@@ -1,0 +1,909 @@
+# Space Mission Simulator: Step-by-Step Implementation Plan
+
+> **Status:** Technical plan; this document does not implement any services.  
+> **Related architecture document:** [architecture-and-learning-roadmap.md](./architecture-and-learning-roadmap.md).  
+> **Versions checked:** December 15, 2026. Recheck versions when implementation begins because releases change.
+
+This document turns the architecture into an executable sequence of work. Commands target Windows PowerShell and should be run by the implementer at the indicated stage. The repository remains without application code until the plan is approved.
+
+## 1. Technical Decisions
+
+| Area | Choice | Rationale and known limitation |
+|---|---|---|
+| Java | **JDK 27, Eclipse Temurin** | It is the newest version as of 2026-12-15. Java 25 is the latest LTS. Spring Boot 4.2 supports Java 27, and Gradle 9.9.4 runs on JVM 27. Since the priority is using the newest version, start with 27 and monitor compatibility. |
+| Framework | **Spring Boot 4.2.0** | Provides HTTP APIs, configuration, and database integration without writing basic infrastructure by hand. |
+| Build | **Gradle Wrapper 9.9.4** | The wrapper pins the version used by the project. Each service has its own wrapper and build, although both live in the same repository. |
+| Local database | **Supabase CLI + local PostgreSQL** | Java uses JDBC and SQL/Flyway. We will not use the Java SDK or `service_role` keys: the learning case is a persistent backend connected directly to Postgres. |
+| MVP data boundary | **One local Supabase database, two schemas** | A local Supabase project provides one `postgres` database, so `mission_control` and `logistics` are separate schemas within it. This teaches ownership and prevents shared tables, but the MVP does not isolate physical/logical databases or credentials. The limitation and later migration to dedicated roles are documented below. |
+| Messaging | **Apache Kafka 4.4.0, in M5** | Start Kafka in Docker when there is a useful event consumer. Until then, HTTP integration teaches timeouts and partial failures without combining two new problems. |
+| Testing | **JUnit Jupiter through Spring Boot Test** | The Spring Boot BOM manages versions. Testcontainers/PostgreSQL is introduced later for automated integration tests against a real database. |
+| Nullability | **NullAway + JSpecify** | “Null-alway” was interpreted as **NullAway**. It analyzes code during compilation using nullability annotations; it is not a production runtime dependency. |
+| API contract and exploration | **OpenAPI YAML + local Swagger UI** | Files under `contracts/openapi/` are the versioned contracts; Swagger UI displays them and lets us send requests from a browser without building a custom frontend. |
+| Inter-service contract | **Synchronous REST/JSON in the MVP** | Requests use a stable attempt identity to allow safe replay. |
+| Repository | **Monorepo with independent builds** | One folder per service simplifies navigation; separate wrappers and builds preserve each service's ability to compile and package independently. There is no shared domain library in the MVP. |
+
+### Java 27 and Kafka
+
+Java 27 is the newest version, but it is not an LTS release. Kafka 4.4 documentation lists Java 17, 21, and 25 as fully supported and classifies releases newer than the latest LTS as *best-effort*. The broker runs in the official Docker image with its own runtime; the Kafka client inside our Java 27 process will still be validated in M5. If a tooling incompatibility blocks progress, test JDK 25 LTS and record the difference without changing the architecture.
+
+### Supabase and Data Isolation
+
+The local Supabase database is PostgreSQL, accessible through JDBC at `localhost:54322`. In the MVP, services have separate schemas and Flyway migrations but share one database instance and initially use one local development credential. This keeps the first integration small. **Do not publish this configuration or reuse the local credential.** In M6, create distinct PostgreSQL roles, grant each access only to its own schema, and load local passwords from environment variables. An optional later milestone can create a separate database/project per service to demonstrate stricter isolation.
+
+> **Term — database per service:** Each service owns the data and migrations that represent its domain. This is an ownership rule, not necessarily one physical server per service. The MVP's schema-per-service arrangement respects ownership but does not provide complete isolation through dedicated databases and users. In particular, Logistics must not query Mission Control tables or vice versa.
+
+## 2. How Milestones Map to the Concept Table
+
+The IDs match the concept table in [architecture-and-learning-roadmap.md](./architecture-and-learning-roadmap.md).
+
+| ID | Concept | First practice location |
+|---|---|---|
+| C01 | Service boundaries and trade-offs | Decide what belongs to Mission Control and Logistics in M1; later decide whether Weather, Vehicle, and History warrant separate services |
+| C02 | Data ownership / database per service | Separate schemas and migrations in M1; dedicated roles in M6; optional database isolation in M7 |
+| C03 | Communication, APIs, and contracts; HTTP versus events | OpenAPI, Swagger UI, and REST in M0/M1; compare with Kafka events in M5 |
+| C04 | Resilience: timeouts, retries, circuit breakers, and bulkheads | Bounded timeout and retry in M2; circuit breakers and concurrency limits later |
+| C05 | Eventual consistency, Saga, and compensation | Persisted Saga and reservation release in M4 |
+| C06 | Idempotency, duplicates, and delivery | Mission key and attempt ID in M1; idempotent consumer in M5 |
+| C07 | Fan-out, performance, and backpressure | Chained calls and concurrency in M2/M7 |
+| C08 | Logs, metrics, and traces | Correlation IDs in M1; distributed observability in M6 |
+| C09 | Unit, integration, and contract testing | JUnit from M1; Postgres Testcontainers in M2; consumer contract in M6 |
+| C10 | Transactional outbox | Write the mission change and event in the same local commit in M5 |
+| C11 | Configuration, health, and independent deployment | Separate builds from M0; containers and health checks in M6/M7 |
+| C12 | Gateway, discovery, and load balancing | Optional exercise in M7, after several services exist |
+| C13 | Inter-service security and credentials | Database roles and internal authentication in M6 |
+| C14 | CQRS and event sourcing | Read projection in M5/M8; event sourcing is optional for comparison, not a requirement |
+| C15 | Kubernetes, service mesh, and advanced topics | Optional experiments after the earlier milestones |
+
+Interview likelihood remains qualitative and role-specific; see the assessment in the concept table. The sequence prioritizes topics that commonly appear in backend interviews: data, APIs, concurrency, failures, testing, and ownership before advanced platform topics.
+
+## 3. M0 — Install Tools and Create the Two Service Skeletons
+
+**Concepts:** C01, C02, C03, C09, C11.  
+**Milestone outcome:** both projects compile independently; Supabase starts locally; contracts are versioned. There is no business flow yet.
+
+### 3.1 Install and Verify JDK 27
+
+The example uses Temurin. If `winget` cannot find the package ID on your computer, download the Windows x64 MSI from the Temurin 27 releases page.
+
+```powershell
+winget install --id EclipseAdoptium.Temurin.27.JDK --exact
+```
+
+Open a new PowerShell window and verify:
+
+```powershell
+java --version
+javac --version
+```
+
+Both commands should show version 27. If multiple Java versions are installed, verify `JAVA_HOME` and `PATH` order before generating the builds.
+
+### 3.2 Install Docker Desktop and Supabase CLI
+
+Docker Desktop is required for the local Supabase stack and later for Kafka and containerized services.
+
+```powershell
+winget install --id Docker.DockerDesktop --exact
+```
+
+Start Docker Desktop and confirm that the daemon is active:
+
+```powershell
+docker version
+docker compose version
+```
+
+Install the Supabase CLI through Scoop. Use CLI 3.4.0 or later for the commands and configuration documented here. If Scoop is not installed yet, follow its official installation guide before running these commands.
+
+```powershell
+scoop bucket add supabase https://github.com/supabase/scoop-bucket.git
+scoop install supabase
+supabase --version
+```
+
+On first startup, Docker may download several Supabase images. This is separate from a Java build.
+
+### 3.3 Create the Initial Repository Structure
+
+Run this from the `ProjectMS` root:
+
+```powershell
+New-Item -ItemType Directory -Force `
+  plans\mission-simulator, `
+  contracts\openapi, `
+  scripts, `
+  services\mission-control, `
+  services\logistics, `
+  supabase
+```
+
+Generate the two projects separately with Spring Initializr. The loop avoids maintaining two nearly identical URLs:
+
+```powershell
+$services = @(
+  @{ Name = 'mission-control'; PackageName = 'dev.projectms.missioncontrol' },
+  @{ Name = 'logistics'; PackageName = 'dev.projectms.logistics' }
+)
+
+foreach ($service in $services) {
+  $servicePath = Join-Path 'services' $service.Name
+  $zipPath = Join-Path $env:TEMP ($service.Name + '-' + [guid]::NewGuid().ToString('N') + '-starter.zip')
+  New-Item -ItemType Directory -Force $servicePath | Out-Null
+  if (Test-Path (Join-Path $servicePath 'build.gradle')) {
+    throw "Service $($service.Name) already contains build.gradle; refusing to overwrite files."
+  }
+
+  $query = [ordered]@{
+    type = 'gradle-project'
+    language = 'java'
+    bootVersion = '4.2.0'
+    javaVersion = '27'
+    groupId = 'dev.projectms'
+    artifactId = $service.Name
+    name = $service.Name
+    packageName = $service.PackageName
+    packaging = 'jar'
+    configurationFileFormat = 'yaml'
+  }
+  $queryString = ($query.GetEnumerator() | ForEach-Object {
+    '{0}={1}' -f $_.Key, [uri]::EscapeDataString([string]$_.Value)
+  }) -join '&'
+
+  try {
+    Invoke-WebRequest -Uri ('https://start.spring.io/starter.zip?' + $queryString) `
+      -OutFile $zipPath -UseBasicParsing -ErrorAction Stop
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $servicePath -ErrorAction Stop
+  }
+  finally {
+    if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath }
+  }
+}
+```
+
+Initializr generates the skeleton and Gradle Wrapper. Check each `gradle/wrapper/gradle-wrapper.properties`. Running on JDK 27 requires at least Gradle 9.8; pin both wrappers to 9.9.4. The official SHA-256 for `gradle-9.9.4-bin.zip` is `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b`. If a generated file contains `distributionSha256Sum` for an older version, update it along with the version; never leave an old checksum pointing to a new distribution. If the generated wrapper does not start on JDK 27, download the official Gradle 9.9.4 distribution, verify this SHA, and run the `wrapper` task with it.
+
+```powershell
+Push-Location services\mission-control
+.\gradlew.bat wrapper --gradle-version 9.9.4 --distribution-type bin
+.\gradlew.bat wrapper --gradle-version 9.9.4 --distribution-type bin
+Pop-Location
+
+Push-Location services\logistics
+.\gradlew.bat wrapper --gradle-version 9.9.4 --distribution-type bin
+.\gradlew.bat wrapper --gradle-version 9.9.4 --distribution-type bin
+Pop-Location
+```
+
+Verify the wrapper without installing Gradle globally:
+
+```powershell
+Push-Location services\mission-control
+.\gradlew.bat --version
+Pop-Location
+
+Push-Location services\logistics
+.\gradlew.bat --version
+Pop-Location
+```
+
+After editing `build.gradle`, creating `package-info.java`, and placing the main class in an `@NullMarked` package, verify each service compiles:
+
+```powershell
+Push-Location services\mission-control
+.\gradlew.bat classes
+Pop-Location
+
+Push-Location services\logistics
+.\gradlew.bat classes
+Pop-Location
+```
+
+> **Term — Gradle Wrapper:** `gradlew.bat` downloads and runs the version defined in the repository. Developers and CI use the same version without relying on a global Gradle installation.
+
+### 3.4 Create the Local Supabase Project
+
+Run from the repository root so the CLI creates `supabase/config.jsonc`:
+
+```powershell
+supabase init
+supabase start
+supabase status
+```
+
+The status output should show local PostgreSQL at `localhost:54322` and Supabase Studio at `http://localhost:54323`. The current CLI creates `config.jsonc`; keep the format it generates. Do not run `supabase link` or commands with `--remote` in this plan: all milestones use only the local stack.
+
+To stop the stack without deleting data:
+
+```powershell
+supabase stop
+```
+
+`supabase db reset` recreates the local database from migrations and seeds. Use it intentionally: it deletes local data that is not represented in those files.
+
+### 3.5 First Files to Edit
+
+Create or update these files before implementing the domain:
+
+| File | Contents at this stage |
+|---|---|
+| `README.md` | Project goal, services, local prerequisites, start/stop commands, links to both plans, and local Swagger UI URLs |
+| `.gitignore` | Ignore local secrets (`.env`, `.env.*` except `.env.example`), Gradle caches/build output, local Supabase state, IDE/OS files, logs, and temporary files |
+| `.env.example` | Expected variable names; no real tokens or passwords |
+| `contracts/openapi/mission-control.yaml` | `POST /missions`, `GET /missions/{missionId}`, errors, and the idempotency key |
+| `contracts/openapi/logistics.yaml` | `PUT /internal/reservation-attempts/{attemptId}`, reservation/rejection results, and conflicts |
+| `services/mission-control/build.gradle` | Plugins, dependencies, Java 27 toolchain, JUnit, NullAway, Swagger UI, and OpenAPI resource-copy task |
+| `services/logistics/build.gradle` | Same technical setup, changing only service identity/package and OpenAPI contract source |
+| `.../src/main/resources/application.yml` | Port and datasource/Flyway configuration supplied through environment variables; local Swagger UI contract path |
+| `.../src/main/java/.../*Application.java` | Initializr-generated main class; no mission/reservation logic yet |
+| `.../src/main/java/.../package-info.java` | JSpecify `@NullMarked` for packages checked by NullAway |
+| `supabase/config.jsonc` | Local configuration generated by the Supabase CLI |
+
+Minimum contents for each `package-info.java` package checked by NullAway:
+
+```java
+@org.jspecify.annotations.NullMarked
+package dev.projectms.missioncontrol;
+```
+
+For Logistics, use `package dev.projectms.logistics;`. If additional subpackages are included through `onlyNullMarked`, create a `package-info.java` with `@NullMarked` in each package to be analyzed.
+
+### 3.6 M1 Java Dependencies
+
+The Spring Boot BOM pins compatible versions of Spring, PostgreSQL, Flyway, and testing libraries. Do not declare individual versions for those dependencies.
+
+Proposed base for both `build.gradle` files using the Groovy DSL:
+
+```groovy
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.2.0'
+    id 'net.ltgt.errorprone' version '5.2.0'
+    id 'net.ltgt.nullaway' version '3.3.0'
+}
+
+group = 'dev.projectms'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(27)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation platform('org.springframework.boot:spring-boot-dependencies:4.2.0')
+
+    implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'org.springframework.boot:spring-boot-starter-restclient'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-flyway'
+    implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.3.0'
+    implementation 'org.jspecify:jspecify:1.0.1'
+    runtimeOnly 'org.postgresql:postgresql'
+    runtimeOnly 'org.flywaydb:flyway-database-postgresql'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
+    errorprone 'com.google.errorprone:error_prone_core:2.53.0'
+    errorprone 'com.uber.nullaway:nullaway:0.14.3'
+}
+
+nullaway {
+    onlyNullMarked = true
+    jspecifyMode = true
+    error()
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+}
+
+// In mission-control/build.gradle, copy the central contract into the static resources:
+tasks.named('processResources') {
+    from('../../contracts/openapi/mission-control.yaml') {
+        into 'static'
+        rename { 'openapi.yaml' }
+    }
+}
+```
+
+Repeat this setup in the second service, changing the contract source to `../../contracts/openapi/logistics.yaml`. springdoc 3.3.0 is the line compatible with Spring Boot 4.2; the BOM does not manage this dependency, so its version is explicit. Gradle places compile/test libraries on the appropriate classpaths; NullAway and Error Prone stay in the `errorprone` configuration, not the application runtime. The `spring-boot-starter-webmvc-test` starter already supplies the MVC test dependencies and JUnit Jupiter needed here. With Gradle 9, explicitly declaring the JUnit Platform Launcher in `testRuntimeOnly` avoids test discovery failures.
+
+**Dependencies and tools for later milestones:**
+
+| Milestone | Add |
+|---|---|
+| M2 | `testImplementation 'org.testcontainers:testcontainers-junit-jupiter'`; `testImplementation 'org.testcontainers:testcontainers-postgresql'`; `implementation 'io.github.resilience4j:resilience4j-retry:2.4.0'` and `implementation 'io.github.resilience4j:resilience4j-circuitbreaker:2.4.0'` for retry/circuit-breaker exercises |
+| M5 | `implementation 'org.springframework.boot:spring-boot-starter-kafka'`; `testImplementation 'org.springframework.kafka:spring-kafka-test'` |
+| M6 | `implementation 'org.springframework.boot:spring-boot-starter-actuator'`; `runtimeOnly 'io.micrometer:micrometer-registry-prometheus'`; `implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'`; `implementation 'org.springframework.boot:spring-boot-starter-security'` for internal authorization |
+
+The Spring Boot 4.2.0 BOM manages `spring-boot-starter-kafka`, Testcontainers 2.0.5 modules, the Prometheus registry, and the OpenTelemetry starter. Resilience4j has an explicit version because it is not part of the Spring Boot BOM; use the programmatic APIs from the `retry` and `circuitbreaker` modules to avoid coupling the exercise to a Spring Boot 4-specific starter.
+
+### 3.7 Initial Service Configuration
+
+Mission Control uses port 8081 and the `mission_control` schema; Logistics uses port 8082 and `logistics`. Example `application.yml` for Mission Control:
+
+```yaml
+server:
+  port: ${SERVER_PORT:8081}
+
+projectms:
+  logistics:
+    base-url: ${LOGISTICS_BASE_URL:http://localhost:8082}
+
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+  flyway:
+    default-schema: mission_control
+    schemas: mission_control
+    user: ${DB_MIGRATOR_USERNAME:${DB_USERNAME:postgres}}
+    password: ${DB_MIGRATOR_PASSWORD:${DB_PASSWORD:postgres}}
+
+springdoc:
+  swagger-ui:
+    url: /openapi.yaml
+    disable-swagger-default-url: true
+```
+
+For Logistics, change the port to `8082` and the schema to `logistics`. Each build's `processResources` task copies its central YAML file to `static/openapi.yaml`; the springdoc property makes the UI load that contract. Set the corresponding local `servers.url` in each OpenAPI YAML file (`http://localhost:8081` or `http://localhost:8082`) and define `Idempotency-Key` as a required header parameter. Database defaults are for a freshly started local Supabase instance only. Before running, verify the URL, username, and password printed by `supabase status`. Do not use these defaults with a remote instance.
+
+### 3.8 Define the OpenAPI Contract Boundaries
+
+Before writing controllers, record these candidate fields and statuses in OpenAPI:
+
+- `POST /missions`: `missionName`, `fuelUnits`; accepts `Idempotency-Key`; returns `missionId`, `preparationAttemptId`, `status`, and the reservation result when complete. The final response is `201 Created`; a pending attempt returns `202 Accepted` and a `Location` for `GET /missions/{missionId}`.
+- `GET /missions/{missionId}`: returns persisted state, the attempt, and any rejection reason.
+- Logistics `PUT /internal/reservation-attempts/{attemptId}`: accepts `missionId`, `fuelSku`, and `quantity`; `attemptId` is the operation's idempotent identity. Returns `200` with the persisted reservation/rejection or `409` if the same ID is used with incompatible data.
+- The same key/ID and body return the previous result. The same key/ID with an incompatible body returns `409 Conflict`.
+- A business rejection (for example, insufficient balance) is a normal domain response persisted by Logistics; a transport failure is not a business rejection.
+- After a terminal rejection, a new `POST /missions` with a new `Idempotency-Key` creates a new mission and attempt in the MVP. Retrying preparation for the same mission is outside this first contract.
+
+## 4. M1 — Mission Control + Logistics MVP
+
+**Concepts:** C01, C02, C03, C04 (basic timeout), C06, C08 (correlation IDs in logs), C09, and C11.  
+**Milestone outcome:** end-to-end fuel reservation, status lookup, safe replay, and basic tests.
+
+### 4.1 Create the MVP Schemas
+
+```powershell
+supabase migration new create_service_schemas
+```
+
+Add the following to the file created under `supabase/migrations/`:
+
+```sql
+create schema if not exists mission_control;
+create schema if not exists logistics;
+```
+
+Apply the new migration without deleting local data:
+
+```powershell
+supabase migration up
+```
+
+In the MVP, initial local authentication uses the default administrative user only to reduce setup effort. Each application points to its own schema, and Flyway creates objects only in that schema. In M6, replace this with dedicated migration and runtime roles that have minimum permissions. Document this limitation in the README and architecture plan.
+
+### 4.2 Implement Logistics First
+
+File order:
+
+1. `services/logistics/src/main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql` — inventory, attempt, and reservation tables; unique `attempt_id`.
+2. `.../domain/ReservationResult.java` and `.../domain/ReservationService.java` — reservation and rejection rules.
+3. `.../persistence/InventoryRepository.java` — parameterized SQL and a local transaction.
+4. `.../api/ReservationController.java` — `PUT /internal/reservation-attempts/{attemptId}` and request validation.
+5. JUnit tests for sufficient balance, insufficient balance, concurrent replay of the same ID, and reusing an ID with a different payload.
+
+Create `scripts/dev/seed-logistics.sql` with local inventory and sufficient fuel. This is development DML, not a schema migration; run it through the CLI after Logistics has created its Flyway tables. Initial contents:
+
+```sql
+insert into logistics.inventory_items (sku, available_quantity)
+values ('FUEL-UNIT', 100)
+on conflict (sku) do nothing;
+```
+
+An administrative inventory API is outside the MVP.
+
+In the Logistics transaction, first acquire the attempt through its unique key, for example with `INSERT ... ON CONFLICT DO NOTHING`. If another request already acquired the same key, reload and return its persisted payload/result; return `409` if the payload does not match. Only the request that acquired the key may deduct the balance. Use a conditional update (`available_quantity >= quantity`) for the deduction, and write the attempt, reservation, and result in the same local commit. Do not rely only on `SELECT` followed by `UPDATE`: concurrent requests can observe stale state.
+
+Stable MVP table names: `logistics.inventory_items`, `logistics.reservation_attempts`, `logistics.reservations`, `mission_control.missions`, and `mission_control.preparation_attempts`. Use UUID primary keys and `UNIQUE` idempotency keys; this also avoids transferring sequences when creating roles in M6.
+
+### 4.3 Implement Mission Control
+
+File order:
+
+1. `V1__create_missions_and_preparation_attempts.sql` — mission, unique idempotency key, canonical request hash/fields, and stable attempt.
+2. `domain/Mission.java`, explicit states, and an application service that coordinates preparation.
+3. `persistence/MissionRepository.java` — persist the mission and attempt before the HTTP call.
+4. `client/LogisticsClient.java` — REST call to the private Logistics API.
+5. `api/MissionController.java` — create and look up missions.
+6. Tests for concurrent API idempotency, business results, and pending state.
+7. In each service, log `missionId` and `preparationAttemptId` as structured fields when available.
+
+Before creating a mission/attempt, Mission Control acquires the `Idempotency-Key` through a unique constraint. Under concurrency, the losing request reloads the mission and compares the request; the same key with a different payload returns `409`. Do not generate two attempt IDs for the same key. Do not keep a Mission Control transaction open during a network call: first persist the mission and attempt as `PENDING` and commit, call Logistics, then persist the response in another transaction. Each transaction stays within one service, making the possibility of failure between commits explicit.
+
+Configure Mission Control's `RestClient` with explicit connection and read timeouts. If a timeout occurs, the result is unknown: Logistics may have committed the reservation and lost the response. Persist `PENDING_RECONCILIATION`, return `202 Accepted` with a `Location` for lookup, and never create a new attempt identity in this path.
+
+### 4.4 Run Both Services
+
+In an initial terminal at the project root, start Supabase if it is not already running:
+
+```powershell
+supabase start
+```
+
+When creating the database from scratch, follow this order: run `supabase migration up` for the schemas; start Logistics once so Flyway creates its tables; run the fixture; then start Logistics and Mission Control. Reserve `supabase db reset` for intentionally recreating local state. After a reset, reapply the migration, start the services so Flyway can run, and apply the fixture again.
+
+Terminal 1: start Logistics:
+
+```powershell
+Set-Location services\logistics
+$env:SERVER_PORT = '8082'
+$env:DB_URL = 'jdbc:postgresql://localhost:54322/postgres?currentSchema=logistics'
+$env:DB_USERNAME = 'postgres'
+$env:DB_PASSWORD = 'postgres'
+.\gradlew.bat bootRun
+```
+
+When the log shows that Logistics Flyway migrations have completed, run the fixture from another PowerShell terminal at the repository root:
+
+```powershell
+supabase db query --file scripts/dev/seed-logistics.sql
+```
+
+Terminal 2: start Mission Control in another PowerShell window:
+
+```powershell
+Set-Location services\mission-control
+$env:SERVER_PORT = '8081'
+$env:DB_URL = 'jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control'
+$env:DB_USERNAME = 'postgres'
+$env:DB_PASSWORD = 'postgres'
+$env:LOGISTICS_BASE_URL = 'http://localhost:8082'
+.\gradlew.bat bootRun
+```
+
+Configure `LOGISTICS_BASE_URL` in `application.yml`, for example with a default of `http://localhost:8082`. Use separate terminals because each service needs its own environment variables.
+
+### 4.5 Use Swagger UI to Call the Services
+
+With both services running, open:
+
+- Mission Control: `http://localhost:8081/swagger-ui.html`
+- Logistics: `http://localhost:8082/swagger-ui.html`
+
+In Mission Control's UI, select `POST /missions`, click **Try it out**, fill in `Idempotency-Key` and the JSON body, then execute the request. The response shows the status and `missionId`; then run `GET /missions/{missionId}` to look up the mission. Replaying `POST` with the same key and body demonstrates idempotency; reusing the key with a different body should return `409`. Use Logistics' UI to inspect or test its internal contract directly, while the normal workflow goes through Mission Control.
+
+Swagger UI is a local development tool for exercising APIs, not a product interface. Keep Logistics' internal routes out of public access and disable or protect the documentation outside the local environment when security configuration is added in M6.
+
+### 4.6 Call the Workflow from PowerShell (Alternative)
+
+The OpenAPI contract is authoritative. Example request body:
+
+```powershell
+$requestId = [guid]::NewGuid().ToString()
+$headers = @{ 'Idempotency-Key' = $requestId }
+$body = @{
+  missionName = 'Lunar Survey 01'
+  fuelUnits = 10
+} | ConvertTo-Json
+
+$created = Invoke-RestMethod `
+  -Method Post `
+  -Uri 'http://localhost:8081/missions' `
+  -Headers $headers `
+  -ContentType 'application/json' `
+  -Body $body
+
+$created
+Invoke-RestMethod -Method Get -Uri ("http://localhost:8081/missions/{0}" -f $created.missionId)
+```
+
+Replay the same body with the same `Idempotency-Key` and confirm that no second mission or reservation appears. Then send a different body with that key and confirm the `409` conflict.
+
+In the test `local` profile, add a fault injector that delays Logistics' response **after the commit** for longer than the client's read timeout. The first `POST` should leave Mission Control in `PENDING_RECONCILIATION`; query it with `GET`, then replay the same `POST` with the same key and confirm that Logistics returns the already-persisted reservation. Disable this injector outside the local profile. Repeat the scenario by restarting Mission Control before the replay: recovery must use the same `preparationAttemptId`.
+
+### 4.7 JUnit Tests and MVP Completion
+
+From each service directory:
+
+```powershell
+.\gradlew.bat test
+```
+
+Test types and what they teach:
+
+| Test | MVP example | Concepts |
+|---|---|---|
+| Unit | Reservation policy and mission transitions without real HTTP/database | C01, C06, C09 |
+| MVC/API | Validation, HTTP status, error format, and idempotency header | C03, C09 |
+| Repository | Balance and attempt persisted in local PostgreSQL | C02, C09 |
+| Cross-process integration | Start both services and call Mission Control, which calls Logistics | C03, C06, C08, C11 |
+
+Acceptance criteria:
+
+- A mission with sufficient balance creates exactly one reservation and reaches a confirmed state.
+- Insufficient balance produces a business rejection without reducing inventory.
+- Replaying the same attempt returns the known result without duplicating effects.
+- Reusing a key with a different body returns a conflict.
+- Two concurrent attempts for the last unit produce at most one reservation.
+- Concurrent calls with the same `Idempotency-Key` create one mission/attempt; concurrent calls with the same `attemptId` create at most one reservation.
+- A timeout after Logistics commits leaves a queryable pending state; replaying the same operation and restarting Mission Control converge to one reservation and a confirmed state.
+- Each application starts, compiles, and runs its tests without building the other service.
+- If Logistics is unavailable, the call has a bounded timeout and Mission Control persists a queryable/recoverable state, without an automatic worker yet.
+- The create and lookup workflow can be run through local Swagger UI without a custom frontend.
+
+## 5. M2 — Failures, Timeouts, Retries, Concurrency, and Integration Tests
+
+**Concepts:** C04, C06, C07, and C09.
+
+1. Implement a resumable worker for `PENDING_RECONCILIATION` attempts; M1 already supports manually replaying the same operation.
+2. Add bounded automatic retries, backoff, and jitter only for transient failures. Replay with the same `preparationAttemptId`; a new identity could duplicate the reservation.
+3. Add a Resilience4j circuit breaker programmatically after tests demonstrate timeout/retry behavior. Use `resilience4j-retry` and `resilience4j-circuitbreaker` without an auto-configuration starter; this keeps the exercise independent of compatibility between Spring Boot versions.
+4. Add the BOM-managed Testcontainers modules to repository tests. Each service starts a test PostgreSQL instance, applies its Flyway migrations, and checks constraints/transactions without depending on the developer's persistent database. Use `@DynamicPropertySource` to provide the URL/credentials; add `spring-boot-testcontainers` only if the implementation chooses `@ServiceConnection`.
+5. Test Logistics being stopped; slow responses; responses delayed after commit; Mission Control restarts; two concurrent reservations; and replay after success and rejection.
+6. Measure concurrency and set call/connection limits. Mission/attempt IDs should already appear in logs from M1; evaluate metrics and traces here (C08).
+
+**Acceptance:** repeated failures do not duplicate reservations, pending states can be resumed, the system does not hold threads/database connections indefinitely, and tests do not depend on execution order.
+
+## 6. M3 — Weather Simulator as a Third Service
+
+**Concepts:** C01, C03, C04, and C09.
+
+1. Generate a third independent Spring Boot project using the M0 process; name/package: `weather-simulator` / `dev.projectms.weathersimulator`.
+2. Create a `weather` schema in the local database and maintain its own migrations.
+3. Create deterministic scenarios by time window: `CLEAR`, `DELAY`, and `UNSAFE`.
+4. Expose `GET /internal/weather-windows/{windowId}`. Mission Control queries the weather, records which forecast it used, and then proceeds according to the sequence defined in the roadmap.
+5. Simulate delays and unavailability to practice timeouts. Weather does not reserve resources or modify other services' tables.
+6. Add tests for the three scenarios, the HTTP contract, and how Mission Control records its decision.
+
+**Acceptance:** scenarios are reproducible; unavailability is distinguishable from unfavorable weather; services have no database dependency on one another.
+
+## 7. M4 — Vehicle Readiness and Saga Compensation
+
+**Concepts:** C02, C04, C05, C06, and C09.
+
+Create this service only if it has its own lifecycle: inspections, expiration dates, and exclusive allocation by time window. A boolean property alone does not justify another service.
+
+1. Generate `vehicle-readiness` as an independent project with its own schema.
+2. Persist vehicles, inspections, and allocations; expose an API to allocate and release a vehicle idempotently.
+3. Create an orchestrated Saga in Mission Control with persisted states. Each step calls a service and records progress/errors.
+4. To exercise compensation, reserve fuel and a vehicle, then deliberately trigger a weather failure. Mission Control calls compensating operations to release the resources.
+5. If a reservation/allocation result is unknown because of a timeout, do not compensate yet. Replay the idempotent operation with the same ID until its outcome is known; compensate only resources confirmed as reserved. This prevents a `DELETE` from arriving before a delayed `PUT` and leaving an orphan reservation.
+6. Make release idempotent: replaying `DELETE /internal/reservations/{attemptId}` or the equivalent operation must not reverse the reservation twice or add extra inventory.
+7. Test failures before and after each service commit, an orchestrator restart, and failure of the compensation itself.
+
+**Acceptance:** the Saga survives a restart; compensations are persisted and repeatable; an unavailable compensation appears as an operational pending state rather than a magical rollback.
+
+> **Term — Saga:** A sequence of local transactions across services, with business compensation actions for failures. It is not a global ACID transaction; each compensation can fail and must be resumable.
+
+## 8. M5 — Kafka, Transactional Outbox, and History Projection
+
+**Concepts:** C03, C06, C08, C09, C10, and an introduction to C14.
+
+Introduce Kafka once there is a useful event consumer. Do not replace HTTP indiscriminately: Mission Control still needs a synchronous response to a reservation request. Kafka initially notifies consumers about confirmed changes and feeds Mission History.
+
+### 8.1 Start the Local Broker
+
+The applications still run on the host and connect to `localhost:9092`:
+
+```powershell
+docker run --name mission-kafka --detach --publish 9092:9092 apache/kafka:4.4.0
+```
+
+To watch startup, open another terminal; `Ctrl+C` stops only the log stream, not the broker:
+
+```powershell
+docker logs --follow mission-kafka
+```
+
+The official Apache Kafka image uses standalone KRaft with a default local-startup configuration. Wait for the broker to respond before creating a topic:
+
+```powershell
+do {
+  docker exec mission-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+  $brokerReady = $LASTEXITCODE -eq 0
+  if (-not $brokerReady) { Start-Sleep -Seconds 2 }
+} until ($brokerReady)
+```
+
+Create a development topic (a single partition and replica are for the local broker only):
+
+```powershell
+docker exec mission-kafka /opt/kafka/bin/kafka-topics.sh `
+  --bootstrap-server localhost:9092 `
+  --create `
+  --topic mission-events.v1 `
+  --partitions 1 `
+  --replication-factor 1
+```
+
+Keep the broker running while Mission Control and Mission History use it. The `docker run` command creates the container in the first session; use `docker start mission-kafka` in later sessions. At the end of a learning session, stop the container and remove it if you want to discard the local broker:
+
+```powershell
+docker stop mission-kafka
+docker rm mission-kafka
+```
+
+### 8.2 Add Kafka to the Services
+
+Add the following to Mission Control and Mission History:
+
+```groovy
+implementation 'org.springframework.boot:spring-boot-starter-kafka'
+testImplementation 'org.springframework.kafka:spring-kafka-test'
+```
+
+Let the Spring Boot BOM select the versions. Configure `spring.kafka.bootstrap-servers` through an environment variable; locally, use `localhost:9092`.
+
+1. Define a versioned event such as `MissionPreparedV1` with `eventId`, `missionId`, a monotonic mission version, `occurredAt`, and the state needed by the projection—without publishing unnecessary internal data. Use `missionId` as the Kafka key to keep a mission's events in the same partition.
+2. Create an outbox table in the Mission Control schema.
+3. In the same local transaction, write the new mission state and the outbox row.
+4. Create a relay that publishes pending rows to Kafka; mark them as published after broker confirmation.
+5. Create `mission-history` to consume the topic, enforce unique `eventId`, and update its projection in the same local transaction. Commit the Kafka offset only after that database commit. Ignore events whose version has already been applied.
+6. Test a crash after the database commit but before publication, repeated publication, consumer restart, replay after persisting the projection but before committing the offset, and out-of-order events.
+
+> **Term — transactional outbox:** A service writes state and a pending event in the same database commit. A relay publishes the event later. This avoids the gap where the database transaction commits but the process crashes before sending the message. Delivery can still be repeated, so consumers must be idempotent.
+
+**Acceptance:** after a restart, events committed in the database reach the consumer; duplicates do not duplicate the projection; history converges and does not become the authority for whether a reservation exists.
+
+## 9. M6 — Security, Health Checks, and Observability
+
+**Concepts:** C02, C08, C09, C11, and C13.
+
+1. Create and version the migration:
+
+```powershell
+supabase migration new add_service_database_roles
+```
+
+It creates roles without passwords, transfers existing schemas and objects, and grants minimum access. The SQL must match the final table names defined by Flyway migrations:
+
+```sql
+do $$ begin
+  if not exists (select 1 from pg_roles where rolname = 'mission_control_migrator') then
+    create role mission_control_migrator login;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'mission_control_app') then
+    create role mission_control_app login;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'logistics_migrator') then
+    create role logistics_migrator login;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'logistics_app') then
+    create role logistics_app login;
+  end if;
+end $$;
+
+grant connect on database postgres to mission_control_migrator, mission_control_app,
+  logistics_migrator, logistics_app;
+
+alter schema mission_control owner to mission_control_migrator;
+alter schema logistics owner to logistics_migrator;
+
+alter table mission_control.missions owner to mission_control_migrator;
+alter table mission_control.preparation_attempts owner to mission_control_migrator;
+alter table mission_control.flyway_schema_history owner to mission_control_migrator;
+alter table logistics.inventory_items owner to logistics_migrator;
+alter table logistics.reservation_attempts owner to logistics_migrator;
+alter table logistics.reservations owner to logistics_migrator;
+alter table logistics.flyway_schema_history owner to logistics_migrator;
+
+revoke all on schema mission_control from logistics_app;
+revoke all on schema logistics from mission_control_app;
+revoke all on schema public from mission_control_app, logistics_app;
+grant usage on schema mission_control to mission_control_app;
+grant usage on schema logistics to logistics_app;
+
+grant select, insert, update, delete on all tables in schema mission_control to mission_control_app;
+grant select, insert, update, delete on all tables in schema logistics to logistics_app;
+revoke all on table mission_control.flyway_schema_history from mission_control_app;
+revoke all on table logistics.flyway_schema_history from logistics_app;
+grant usage, select, update on all sequences in schema mission_control to mission_control_app;
+grant usage, select, update on all sequences in schema logistics to logistics_app;
+
+alter default privileges for role mission_control_migrator in schema mission_control
+  grant select, insert, update, delete on tables to mission_control_app;
+alter default privileges for role mission_control_migrator in schema mission_control
+  grant usage, select, update on sequences to mission_control_app;
+alter default privileges for role logistics_migrator in schema logistics
+  grant select, insert, update, delete on tables to logistics_app;
+alter default privileges for role logistics_migrator in schema logistics
+  grant usage, select, update on sequences to logistics_app;
+```
+
+2. Apply the migration only to the local stack:
+
+```powershell
+supabase migration up
+```
+
+3. Generate four local alphanumeric secrets, set the passwords, and save them in `.env.local`. This file must be ignored by Git; a versioned migration must never contain passwords.
+
+```powershell
+$mcMigratorPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+$mcAppPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+$logisticsMigratorPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+$logisticsAppPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+
+supabase db query "ALTER ROLE mission_control_migrator PASSWORD '$mcMigratorPassword';"
+supabase db query "ALTER ROLE mission_control_app PASSWORD '$mcAppPassword';"
+supabase db query "ALTER ROLE logistics_migrator PASSWORD '$logisticsMigratorPassword';"
+supabase db query "ALTER ROLE logistics_app PASSWORD '$logisticsAppPassword';"
+
+@"
+MC_MIGRATOR_PASSWORD=$mcMigratorPassword
+MC_APP_PASSWORD=$mcAppPassword
+LOGISTICS_MIGRATOR_PASSWORD=$logisticsMigratorPassword
+LOGISTICS_APP_PASSWORD=$logisticsAppPassword
+"@ | Set-Content -Encoding ascii .env.local
+```
+
+If `supabase db reset` is used after M6, check the role status and rerun the four `ALTER ROLE ... PASSWORD` commands using the values in `.env.local` before starting the services.
+
+4. In each application terminal, load only that service's two passwords. Mission Control:
+
+```powershell
+$localSecrets = Get-Content ..\..\.env.local -Raw | ConvertFrom-StringData
+$env:DB_USERNAME = 'mission_control_app'
+$env:DB_PASSWORD = $localSecrets.MC_APP_PASSWORD
+$env:DB_MIGRATOR_USERNAME = 'mission_control_migrator'
+$env:DB_MIGRATOR_PASSWORD = $localSecrets.MC_MIGRATOR_PASSWORD
+```
+
+For Logistics, use `logistics_app`, `LOGISTICS_APP_PASSWORD`, `logistics_migrator`, and `LOGISTICS_MIGRATOR_PASSWORD`. Flyway uses the migration-owner credential for schema changes; normal application queries use the restricted role. Domain IDs use UUIDs; if any migration has created sequences, transfer ownership of those sequences too.
+5. The SQL above covers the M1 service pair. Repeat the pattern for each service created in M3–M5, transferring its schema, tables, and `flyway_schema_history` to dedicated roles without granting cross-service privileges.
+6. Explicitly test that Logistics cannot read/write `mission_control` and Mission Control cannot modify inventory directly. Revoke unnecessary access to public schemas.
+7. Define service-to-service authentication for internal endpoints. Use different secrets per environment and support rotation; do not use Supabase `anon`/`service_role` keys to authenticate Java processes to each other.
+8. Add Actuator and expose only the required health/readiness endpoints. Keep Swagger UI useful in the local profile, but disable or protect `/swagger-ui.html`, `/swagger-ui/**`, and `/v3/api-docs/**` outside it. Do not publish every Actuator endpoint without a security decision.
+9. Add metrics, OpenTelemetry/Micrometer traces, and trace-context propagation over HTTP and Kafka; C08 began with correlated logs in M1.
+10. Add contract tests: the Mission Control consumer validates the Logistics contract, and incompatible changes fail before integration.
+11. Review timeouts, retries, and limits as environment-specific external properties.
+
+**Acceptance:** each operation can be traced across services; credentials and internal endpoints are protected; health checks distinguish a live process from a ready dependency; tests detect incompatible contracts.
+
+## 10. M7 — Application Containers, Load, and Scale
+
+**Concepts:** C02, C07, C11, C12, and C15 for comparison only.
+
+1. Create a `Dockerfile` for each Java service, build a small JRE-based image, and copy that service's executable JAR. Do not package all services into one image.
+2. Start with this Dockerfile at `services/mission-control/Dockerfile`:
+
+```dockerfile
+FROM eclipse-temurin:27-jre
+WORKDIR /app
+COPY build/libs/mission-control-0.0.1-SNAPSHOT.jar app.jar
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+```
+
+For Logistics, use the same contents in `services/logistics/Dockerfile`, changing the JAR to `logistics-0.0.1-SNAPSHOT.jar` and updating the image name in the commands.
+
+3. Build the JARs and images from each service folder, then return to the root before using Compose:
+
+```powershell
+Push-Location services\mission-control
+.\gradlew.bat bootJar
+docker build -t projectms/mission-control:dev .
+Pop-Location
+
+Push-Location services\logistics
+.\gradlew.bat bootJar
+docker build -t projectms/logistics:dev .
+Pop-Location
+```
+
+4. Add a root `compose.yaml` for Mission Control, Logistics, Kafka, and History if needed. Application services should use `build.context: ./services/<service-name>`, Kafka should use the official image selected in M5, and database variables should point to `host.docker.internal:54322` while Supabase CLI remains a separate stack.
+5. Configure Kafka listeners for host-to-container and container-to-container traffic; `localhost:9092` inside a container points to that container, not the host.
+6. Start with `docker compose up --build` and stop with `docker compose down`. Preserve data volumes unless the exercise explicitly calls for a reset.
+7. Generate increasing load, measure latency/errors, control reservation concurrency, and observe queues. Set connection/thread limits to avoid saturating the database.
+8. Add an API gateway only after observing the cost of accessing many services directly. Record which problem it solves in the exercise.
+9. Optional: repeat the exercise with isolated databases per service to compare trade-offs with schema-per-service.
+
+**Acceptance:** each application builds and runs its image independently; failures/saturation have metrics and limits; the gateway does not obscure contract or data ownership.
+
+## 11. M8 — Optional Architecture Extensions
+
+**Concepts:** C14 and C15.
+
+- Compare mission lookup through HTTP composition with the Mission History projection through CQRS.
+- Build an event-sourcing proof of concept only to compare reconstruction, versioning, and query costs; do not automatically migrate the primary state.
+- Run local Kubernetes manifests or a service mesh after Docker Compose, contracts, metrics, and health checks are understood. They are not prerequisites for learning microservices.
+
+Finish each extension with a recorded decision: which problem it solved, what additional operations it requires, and whether it is worth keeping in the simulator.
+
+## 12. Expected Folder Structure at the End of M1
+
+```text
+ProjectMS/
+├── README.md
+├── .gitignore
+├── .env.example
+├── contracts/
+│   └── openapi/
+│       ├── mission-control.yaml
+│       └── logistics.yaml
+├── plans/
+│   └── mission-simulator/
+│       ├── architecture-and-learning-roadmap.md
+│       └── implementation-step-by-step.md
+├── scripts/
+├── supabase/
+│   ├── config.jsonc
+│   └── migrations/
+│       └── <timestamp>_create_service_schemas.sql
+└── services/
+    ├── mission-control/
+    │   ├── gradlew.bat
+    │   ├── build.gradle
+    │   └── src/
+    │       ├── main/java/dev/projectms/missioncontrol/...
+    │       ├── main/resources/application.yml
+    │       ├── main/resources/db/migration/V1__create_missions_and_preparation_attempts.sql
+    │       └── test/java/dev/projectms/missioncontrol/...
+    └── logistics/
+        ├── gradlew.bat
+        ├── build.gradle
+        └── src/
+            ├── main/java/dev/projectms/logistics/...
+            ├── main/resources/application.yml
+            ├── main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql
+            └── test/java/dev/projectms/logistics/...
+```
+
+Each application has its own Flyway setup and `flyway_schema_history` table in its corresponding schema. The `supabase/migrations` folder manages only shared local Supabase project structure, such as schemas; do not duplicate service-owned table migrations from Flyway in Supabase CLI migrations.
+
+## 13. Critical Reviews and Recorded Risks
+
+| Risk or trade-off | How the plan addresses it |
+|---|---|
+| Java 27 is not an LTS release | Use it because the goal is to use the newest version; fall back to Java 25 if a dependency blocks progress. |
+| Kafka client support on JDK 27 is best-effort | Run the broker in the official image; add the client only in M5; verify it with a real test before building the projection. |
+| One Supabase project has one database; schemas do not provide full isolation | Use two schemas without shared tables in M1; create dedicated roles in M6; optionally use a separate physical database later. |
+| Mixing Flyway and Supabase CLI can create confusing migration histories | Flyway owns each service's domain tables; Supabase migrations manage only shared local project structure. |
+| A retry after timeout can execute an action twice | Persist a stable ID and idempotency constraint within the service that owns the reservation. |
+| A Saga compensation can fail | Persist the Saga state and each compensation; make compensations idempotent and resumable. |
+| Kafka introduced too early can hide HTTP/failure learning | Defer Kafka until M5, when a useful consumer and business event exist. |
+| Too many services can add distribution without value | Add Weather, Vehicle, and History only when a milestone teaches a specific concept; keep Vehicle conditional. |
+
+## Technical References
+
+- [Oracle Java Downloads — latest JDK 27 and JDK 25 LTS](https://www.oracle.com/java/technologies/downloads/)
+- [Eclipse Adoptium — Temurin installation](https://adoptium.net/installation)
+- [Docker Desktop — Windows installation](https://docs.docker.com/desktop/setup/install/windows-install/)
+- [Spring Boot — 4.2.0 system requirements](https://docs.spring.io/spring-boot/system-requirements.html)
+- [Spring Boot — starters and managed dependencies](https://docs.spring.io/spring-boot/4.2-SNAPSHOT/reference/using/build-systems.html)
+- [springdoc-openapi — Swagger UI with Spring Boot 4](https://springdoc.org/getting-started.html)
+- [springdoc-openapi — configure the UI to use an OpenAPI file](https://springdoc.org/properties.html?from_column=20423)
+- [springdoc-openapi — releases and Spring Boot 4.2 compatibility](https://github.com/springdoc/springdoc-openapi/releases)
+- [Gradle — 9.9.4 release notes](https://docs.gradle.org/9.9.4/release-notes.html)
+- [Gradle — Java compatibility](https://docs.gradle.org/current/userguide/compatibility.html)
+- [Gradle — distribution checksums](https://gradle.org/release-checksums/)
+- [Gradle — running tests with JUnit Platform](https://docs.gradle.org/current/userguide/java_testing.html)
+- [Spring Initializr — API generation](https://github.com/spring-io/start.spring.io/blob/main/USING.adoc)
+- [PowerShell — Invoke-WebRequest](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/invoke-webrequest?view=powershell-5.1)
+- [Supabase — CLI installation and startup](https://supabase.com/docs/guides/local-development/cli/getting-started)
+- [Supabase — CLI configuration formats](https://supabase.com/docs/guides/local-development/cli/config-formats)
+- [Supabase — local migrations](https://supabase.com/docs/guides/local-development/database-migrations)
+- [Supabase CLI — run local SQL with `db query`](https://supabase.com/docs/reference/cli/supabase-db-query)
+- [Supabase — PostgreSQL connections and pooler modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
+- [Supabase — PostgreSQL roles](https://supabase.com/docs/guides/database/postgres/roles)
+- [Apache Kafka — downloads and 4.4.0 release](https://kafka.apache.org/downloads/)
+- [Apache Kafka — official Docker image](https://kafka.apache.org/44/getting-started/docker/)
+- [Apache Kafka — Java support](https://kafka.apache.org/44/operations/java-version/)
+- [NullAway — releases](https://github.com/uber/NullAway/releases)
+- [NullAway Gradle plugin — configuration and JSpecify](https://github.com/tbroyer/gradle-nullaway-plugin)
+- [Error Prone Gradle plugin](https://plugins.gradle.org/plugin/net.ltgt.errorprone)
+- [NullAway Gradle plugin](https://plugins.gradle.org/plugin/net.ltgt.nullaway)
+- [Spring Boot — Testcontainers](https://docs.spring.io/spring-boot/reference/testing/testcontainers.html)
+- [Resilience4j — Spring Boot 4 starter](https://github.com/resilience4j/resilience4j/tree/master/resilience4j-spring-boot4)
+- [Microsoft — data considerations for microservices](https://learn.microsoft.com/en-us/azure/architecture/microservices/design/data-considerations)
+- [microservices.io — transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)
