@@ -2,7 +2,7 @@
 
 > **Status:** Architecture proposal reviewed alongside the [step-by-step implementation plan](./implementation-step-by-step.md); approval is still pending before implementation.  
 > **Goal:** Learn microservices through a fictional system that can be built and exercised incrementally.  
-> **Stack:** Java 27, Spring Boot 4.2.0, Gradle 9.9.4, local Supabase/PostgreSQL, Kafka 4.4.0 in M5, JUnit Jupiter, and NullAway. Installation and version details are in the [step-by-step implementation plan](./implementation-step-by-step.md).
+> **Stack:** Eclipse Temurin 25 LTS, Spring Boot 4.2.0, Gradle 9.9.4, local Supabase/PostgreSQL, Kafka 4.4.0 in M5, JUnit Jupiter, and NullAway. Installation and version details are in the [step-by-step implementation plan](./implementation-step-by-step.md).
 
 ## 1. Goal and Scope
 

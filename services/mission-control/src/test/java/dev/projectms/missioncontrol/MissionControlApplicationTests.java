@@ -1,13 +1,13 @@
-package com.atila.projectms;
+package dev.projectms.missioncontrol;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 
 @SpringBootTest
-class ProjectMsApplicationTests {
+class MissionControlApplicationTests {
 
-  @Test
-  void contextLoads() {
-  }
+	@Test
+	void contextLoads() {
+	}
 
 }

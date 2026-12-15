@@ -4,13 +4,13 @@
 > **Related architecture document:** [architecture-and-learning-roadmap.md](./architecture-and-learning-roadmap.md).  
 > **Versions checked:** December 15, 2026. Recheck versions when implementation begins because releases change.
 
-This document turns the architecture into an executable sequence of work. Commands target Windows PowerShell and should be run by the implementer at the indicated stage. The repository remains without application code until the plan is approved.
+This plan uses the existing `ProjectMS` Git repository, which was initialized with IntelliJ IDEA's Spring Boot wizard. Run the PowerShell blocks from the `ProjectMS` project root unless a step specifies a different working directory.
 
 ## 1. Technical Decisions
 
 | Area | Choice | Rationale and known limitation |
 |---|---|---|
-| Java | **JDK 27, Eclipse Temurin** | It is the newest version as of 2026-12-15. Java 25 is the latest LTS. Spring Boot 4.2 supports Java 27, and Gradle 9.9.4 runs on JVM 27. Since the priority is using the newest version, start with 27 and monitor compatibility. |
+| Java | **Eclipse Temurin 25 LTS** | Java 25 is fully supported by Apache Kafka 4.4 and is the baseline for building and running the services. |
 | Framework | **Spring Boot 4.2.0** | Provides HTTP APIs, configuration, and database integration without writing basic infrastructure by hand. |
 | Build | **Gradle Wrapper 9.9.4** | The wrapper pins the version used by the project. Each service has its own wrapper and build, although both live in the same repository. |
 | Local database | **Supabase CLI + local PostgreSQL** | Java uses JDBC and SQL/Flyway. We will not use the Java SDK or `service_role` keys: the learning case is a persistent backend connected directly to Postgres. |
@@ -22,9 +22,9 @@ This document turns the architecture into an executable sequence of work. Comman
 | Inter-service contract | **Synchronous REST/JSON in the MVP** | Requests use a stable attempt identity to allow safe replay. |
 | Repository | **Monorepo with independent builds** | One folder per service simplifies navigation; separate wrappers and builds preserve each service's ability to compile and package independently. There is no shared domain library in the MVP. |
 
-### Java 27 and Kafka
+### Eclipse Temurin 25 and Kafka
 
-Java 27 is the newest version, but it is not an LTS release. Kafka 4.4 documentation lists Java 17, 21, and 25 as fully supported and classifies releases newer than the latest LTS as *best-effort*. The broker runs in the official Docker image with its own runtime; the Kafka client inside our Java 27 process will still be validated in M5. If a tooling incompatibility blocks progress, test JDK 25 LTS and record the difference without changing the architecture.
+Use Eclipse Temurin 25 LTS for local development and the application containers. Apache Kafka 4.4 lists Java 25 as fully supported. The Kafka broker runs in KRaft mode with the Java runtime bundled in the official Docker image. In M5, verify that the services running on Temurin 25 can publish to and consume from that broker using the Kafka client version managed by Spring Boot.
 
 ### Supabase and Data Isolation
 
@@ -61,12 +61,12 @@ Interview likelihood remains qualitative and role-specific; see the assessment i
 **Concepts:** C01, C02, C03, C09, C11.  
 **Milestone outcome:** both projects compile independently; Supabase starts locally; contracts are versioned. There is no business flow yet.
 
-### 3.1 Install and Verify JDK 27
+### 3.1 Install and Verify Eclipse Temurin 25 LTS
 
-The example uses Temurin. If `winget` cannot find the package ID on your computer, download the Windows x64 MSI from the Temurin 27 releases page.
+If you already have Eclipse Temurin 25, go straight to the version checks. If `winget` cannot find the package, download the Windows JDK MSI for your architecture from the [Temurin 25 releases page](https://adoptium.net/temurin/releases/?version=25).
 
 ```powershell
-winget install --id EclipseAdoptium.Temurin.27.JDK --exact
+winget install --id EclipseAdoptium.Temurin.25.JDK --exact
 ```
 
 Open a new PowerShell window and verify:
@@ -76,24 +76,39 @@ java --version
 javac --version
 ```
 
-Both commands should show version 27. If multiple Java versions are installed, verify `JAVA_HOME` and `PATH` order before generating the builds.
+Both commands should report version 25. Check that `JAVA_HOME` points to the Temurin 25 JDK and that `PATH` resolves its `bin` directory first if you have multiple Java installations.
 
-### 3.2 Install Docker Desktop and Supabase CLI
+### 3.2 Set Up Docker Desktop and Supabase CLI
 
-Docker Desktop is required for the local Supabase stack and later for Kafka and containerized services.
+Docker Desktop is required for the local Supabase stack and later for Kafka and containerized services. If it is already installed, open the Docker menu from the Windows system tray, select **Check for updates**, and follow the prompts. You can also update from PowerShell if WinGet recognizes the installation. [Docker Desktop update FAQ](https://docs.docker.com/desktop/troubleshoot-and-support/faqs/releases/)
+
+```powershell
+winget upgrade --id Docker.DockerDesktop --exact
+```
+
+For a first-time installation:
 
 ```powershell
 winget install --id Docker.DockerDesktop --exact
 ```
 
-Start Docker Desktop and confirm that the daemon is active:
+Once Docker Desktop is running, verify that Docker Engine and Compose are available:
 
 ```powershell
 docker version
 docker compose version
 ```
 
-Install the Supabase CLI through Scoop. Use CLI 3.4.0 or later for the commands and configuration documented here. If Scoop is not installed yet, follow its official installation guide before running these commands.
+Use Supabase CLI 3.4.0 or later for the commands and configuration documented here. If a local Supabase stack is already running, back up its schema changes and data before upgrading the CLI. The local container upgrade procedure uses `supabase stop --no-backup`, which deletes the local data volumes. [Supabase CLI update guide](https://supabase.com/docs/guides/local-development/cli/getting-started#update-the-supabase-cli)
+
+If you already installed the CLI through Scoop, update and verify it from PowerShell:
+
+```powershell
+scoop update supabase
+supabase --version
+```
+
+For a first-time installation, install Scoop first if needed, then run:
 
 ```powershell
 scoop bucket add supabase https://github.com/supabase/scoop-bucket.git
@@ -105,7 +120,9 @@ On first startup, Docker may download several Supabase images. This is separate 
 
 ### 3.3 Create the Initial Repository Structure
 
-Run this from the `ProjectMS` root:
+Keep the existing Git repository and its history. IntelliJ's Spring Boot wizard used Spring Initializr to generate the original root starter with Java 25, Spring Boot 4.2.0, and Gradle 9.9.4. If the root starter is still present, keep it in place until the two service builds pass their tests. [IntelliJ IDEA Spring Boot wizard](https://www.jetbrains.com/help/idea/spring-boot.html)
+
+Open PowerShell in the existing `ProjectMS` root, the directory containing `.git/` and `plans/`. Run the directory setup and service generation blocks from there so the relative paths resolve inside this repository.
 
 ```powershell
 New-Item -ItemType Directory -Force `
@@ -117,7 +134,9 @@ New-Item -ItemType Directory -Force `
   supabase
 ```
 
-Generate the two projects separately with Spring Initializr. The loop avoids maintaining two nearly identical URLs:
+From that same project root, run the Spring Initializr loop to create two independent Gradle projects, `services/mission-control` and `services/logistics`.
+
+If both service folders already contain a `build.gradle` and `gradlew.bat`, skip the generation loop and continue with wrapper verification. If only one service is already generated, keep only the missing service in the `$services` list.
 
 ```powershell
 $services = @(
@@ -137,7 +156,7 @@ foreach ($service in $services) {
     type = 'gradle-project'
     language = 'java'
     bootVersion = '4.2.0'
-    javaVersion = '27'
+    javaVersion = '25'
     groupId = 'dev.projectms'
     artifactId = $service.Name
     name = $service.Name
@@ -160,7 +179,7 @@ foreach ($service in $services) {
 }
 ```
 
-Initializr generates the skeleton and Gradle Wrapper. Check each `gradle/wrapper/gradle-wrapper.properties`. Running on JDK 27 requires at least Gradle 9.8; pin both wrappers to 9.9.4. The official SHA-256 for `gradle-9.9.4-bin.zip` is `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b`. If a generated file contains `distributionSha256Sum` for an older version, update it along with the version; never leave an old checksum pointing to a new distribution. If the generated wrapper does not start on JDK 27, download the official Gradle 9.9.4 distribution, verify this SHA, and run the `wrapper` task with it.
+Initializr generates the skeleton and Gradle Wrapper. Check each `gradle/wrapper/gradle-wrapper.properties`. Running Gradle on JDK 25 requires Gradle 9.1.0 or later. Pin both wrappers to 9.9.4. The official SHA-256 for `gradle-9.9.4-bin.zip` is `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b`. If a generated file contains a `distributionSha256Sum` for an older version, update it along with the version. If the generated wrapper does not start on JDK 25, download the official Gradle 9.9.4 distribution, verify this SHA, and run the `wrapper` task with it.
 
 ```powershell
 Push-Location services\mission-control
@@ -174,17 +193,21 @@ Push-Location services\logistics
 Pop-Location
 ```
 
-Verify the wrapper without installing Gradle globally:
+From the project root, verify both wrappers and run the generated tests. Each `Push-Location` runs Gradle inside the corresponding service folder.
 
 ```powershell
 Push-Location services\mission-control
 .\gradlew.bat --version
+.\gradlew.bat test
 Pop-Location
 
 Push-Location services\logistics
 .\gradlew.bat --version
+.\gradlew.bat test
 Pop-Location
 ```
+
+Once both test runs pass, remove any remaining root starter files and its generated root `.gradle/` and `build/` directories. Keep each service's `build.gradle`, `settings.gradle`, and Gradle wrapper. Use the root `.gitignore` and `.gitattributes` for both services and remove the duplicate copies generated in the service folders.
 
 After editing `build.gradle`, creating `package-info.java`, and placing the main class in an `@NullMarked` package, verify each service compiles:
 
@@ -199,6 +222,17 @@ Pop-Location
 ```
 
 > **Term — Gradle Wrapper:** `gradlew.bat` downloads and runs the version defined in the repository. Developers and CI use the same version without relying on a global Gradle installation.
+
+#### Configure the IntelliJ IDEA Play Button
+
+If the run configuration still shows `ProjectMS.main` as its classpath, IntelliJ is using the original root starter. Link both service builds so the IDE can find their Spring Boot classes.
+
+1. With the `ProjectMS` repository open, go to **View → Tool Windows → Gradle**. Select **Link Gradle Project** and choose `services/mission-control/build.gradle`. Repeat for `services/logistics/build.gradle`.
+2. Once both services appear in the Gradle tool window, right-click the old `ProjectMS` Gradle entry if it is still listed and select **Unlink Gradle Project**. [IntelliJ Gradle project linking](https://www.jetbrains.com/help/idea/gradle.html#link_gradle_project)
+3. Open `MissionControlApplication.java`, click the green triangle next to `main()`, and choose **Run 'MissionControlApplication'**. IntelliJ creates a Spring Boot configuration for the service. Repeat for `LogisticsApplication.java`.
+4. Select the service configuration from the top toolbar and click **Run**. If the IDE asks for a JDK, choose **Temurin 25**. [IntelliJ Spring Boot run configurations](https://www.jetbrains.com/help/idea/spring-boot.html)
+
+To make the Play button run Gradle's `bootRun` task, open **Run → Edit Configurations**, add a **Gradle** configuration, select the linked service as the Gradle project, and enter `bootRun` in the **Run** field. [IntelliJ Gradle run configurations](https://www.jetbrains.com/help/idea/run-debug-gradle.html)
 
 ### 3.4 Create the Local Supabase Project
 
@@ -231,7 +265,7 @@ Create or update these files before implementing the domain:
 | `.env.example` | Expected variable names; no real tokens or passwords |
 | `contracts/openapi/mission-control.yaml` | `POST /missions`, `GET /missions/{missionId}`, errors, and the idempotency key |
 | `contracts/openapi/logistics.yaml` | `PUT /internal/reservation-attempts/{attemptId}`, reservation/rejection results, and conflicts |
-| `services/mission-control/build.gradle` | Plugins, dependencies, Java 27 toolchain, JUnit, NullAway, Swagger UI, and OpenAPI resource-copy task |
+| `services/mission-control/build.gradle` | Plugins, dependencies, Java 25 toolchain, JUnit, NullAway, Swagger UI, and OpenAPI resource-copy task |
 | `services/logistics/build.gradle` | Same technical setup, changing only service identity/package and OpenAPI contract source |
 | `.../src/main/resources/application.yml` | Port and datasource/Flyway configuration supplied through environment variables; local Swagger UI contract path |
 | `.../src/main/java/.../*Application.java` | Initializr-generated main class; no mission/reservation logic yet |
@@ -266,7 +300,7 @@ version = '0.0.1-SNAPSHOT'
 
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(27)
+        languageVersion = JavaLanguageVersion.of(25)
     }
 }
 
@@ -779,7 +813,7 @@ For Logistics, use `logistics_app`, `LOGISTICS_APP_PASSWORD`, `logistics_migrato
 2. Start with this Dockerfile at `services/mission-control/Dockerfile`:
 
 ```dockerfile
-FROM eclipse-temurin:27-jre
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 COPY build/libs/mission-control-0.0.1-SNAPSHOT.jar app.jar
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]
@@ -865,8 +899,7 @@ Each application has its own Flyway setup and `flyway_schema_history` table in i
 
 | Risk or trade-off | How the plan addresses it |
 |---|---|
-| Java 27 is not an LTS release | Use it because the goal is to use the newest version; fall back to Java 25 if a dependency blocks progress. |
-| Kafka client support on JDK 27 is best-effort | Run the broker in the official image; add the client only in M5; verify it with a real test before building the projection. |
+| Kafka integration depends on the client and broker versions working together | Use Java 25 LTS and test publishing and consuming against the M5 KRaft broker with the Spring Boot-managed client. |
 | One Supabase project has one database; schemas do not provide full isolation | Use two schemas without shared tables in M1; create dedicated roles in M6; optionally use a separate physical database later. |
 | Mixing Flyway and Supabase CLI can create confusing migration histories | Flyway owns each service's domain tables; Supabase migrations manage only shared local project structure. |
 | A retry after timeout can execute an action twice | Persist a stable ID and idempotency constraint within the service that owns the reservation. |
@@ -876,7 +909,7 @@ Each application has its own Flyway setup and `flyway_schema_history` table in i
 
 ## Technical References
 
-- [Oracle Java Downloads — latest JDK 27 and JDK 25 LTS](https://www.oracle.com/java/technologies/downloads/)
+- [Eclipse Adoptium — Temurin 25 container images](https://adoptium.net/installation/containers)
 - [Eclipse Adoptium — Temurin installation](https://adoptium.net/installation)
 - [Docker Desktop — Windows installation](https://docs.docker.com/desktop/setup/install/windows-install/)
 - [Spring Boot — 4.2.0 system requirements](https://docs.spring.io/spring-boot/system-requirements.html)
