@@ -1,0 +1,74 @@
+openapi: 3.1.0
+info:
+  title: ProjectMS Logistics API
+  version: 0.1.0
+servers:
+  - url: http://localhost:8082
+paths:
+  '/internal/reservation-attempts/{attemptId}':
+    put:
+      operationId: reserveFuel
+      summary: Process or replay a fuel reservation attempt
+      description: >-
+        The attempt ID is the idempotency identity. The same ID and payload return
+        the stored result, including a business rejection. The same ID with a
+        different payload returns 409.
+      parameters:
+        - name: attemptId
+          in: path
+          description: The preparationAttemptId supplied by Mission Control.
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [missionId, fuelSku, quantity]
+              properties:
+                missionId:
+                  type: string
+                  format: uuid
+                fuelSku:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+            example:
+              missionId: '4bf01f41-4aa3-4f82-a550-58caaefeba06'
+              fuelSku: FUEL-UNIT
+              quantity: 10
+      responses:
+        '200':
+          description: The persisted reservation result or business rejection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationResult'
+        '400':
+          description: The attempt ID or request body is invalid.
+        '409':
+          description: The attempt ID was already used with a different payload.
+components:
+  schemas:
+    ReservationResult:
+      type: object
+      required: [attemptId, status]
+      properties:
+        attemptId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [RESERVED, REJECTED]
+        reservationId:
+          description: Present for a successful reservation.
+          type: string
+          format: uuid
+        rejectionReason:
+          description: Present for a business rejection, such as insufficient fuel.
+          type: string

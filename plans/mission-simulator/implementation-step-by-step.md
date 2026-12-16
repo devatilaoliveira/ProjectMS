@@ -451,14 +451,219 @@ For Logistics, change the port to `8082` and the schema to `logistics`. Each bui
 
 ### 3.8 Define the OpenAPI Contract Boundaries
 
-Before writing controllers, record these candidate fields and statuses in OpenAPI:
+At the repository root, create `contracts/openapi/` beside `services/` and `supabase/`, then save the two files below. Each file describes an HTTP API that its service will implement in M1. [OpenAPI 3.1 specification](https://spec.openapis.org/oas/v3.1.0.html)
 
-- `POST /missions`: `missionName`, `fuelUnits`; accepts `Idempotency-Key`; returns `missionId`, `preparationAttemptId`, `status`, and the reservation result when complete. The final response is `201 Created`; a pending attempt returns `202 Accepted` and a `Location` for `GET /missions/{missionId}`.
-- `GET /missions/{missionId}`: returns persisted state, the attempt, and any rejection reason.
-- Logistics `PUT /internal/reservation-attempts/{attemptId}`: accepts `missionId`, `fuelSku`, and `quantity`; `attemptId` is the operation's idempotent identity. Returns `200` with the persisted reservation/rejection or `409` if the same ID is used with incompatible data.
-- The same key/ID and body return the previous result. The same key/ID with an incompatible body returns `409 Conflict`.
-- A business rejection (for example, insufficient balance) is a normal domain response persisted by Logistics; a transport failure is not a business rejection.
-- After a terminal rejection, a new `POST /missions` with a new `Idempotency-Key` creates a new mission and attempt in the MVP. Retrying preparation for the same mission is outside this first contract.
+#### `contracts/openapi/mission-control.yaml`
+
+```yaml
+openapi: 3.1.0
+info:
+  title: ProjectMS Mission Control API
+  version: 0.1.0
+servers:
+  - url: http://localhost:8081
+paths:
+  /missions:
+    post:
+      operationId: createMission
+      summary: Create a mission and prepare its fuel reservation
+      description: >-
+        Replaying the same key and payload returns the existing mission and resumes
+        its saved preparation attempt if it is pending. Reusing the key with a
+        different payload returns 409. A new key after a rejection creates a new mission.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [missionName, fuelUnits]
+              properties:
+                missionName:
+                  type: string
+                  minLength: 1
+                fuelUnits:
+                  type: integer
+                  minimum: 1
+            example:
+              missionName: Lunar Survey 01
+              fuelUnits: 10
+      responses:
+        '201':
+          description: The mission exists and preparation has a terminal result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mission'
+        '202':
+          description: The mission exists and preparation is pending.
+          headers:
+            Location:
+              description: URI for looking up the mission, such as /missions/{missionId}.
+              required: true
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mission'
+        '400':
+          description: The request body or idempotency key is invalid.
+        '409':
+          description: The idempotency key was already used with a different payload.
+  '/missions/{missionId}':
+    get:
+      operationId: getMission
+      summary: Look up a mission and its current preparation attempt
+      parameters:
+        - name: missionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The persisted mission and its current preparation state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mission'
+        '400':
+          description: The mission ID is invalid.
+        '404':
+          description: No mission exists with this ID.
+components:
+  schemas:
+    Mission:
+      type: object
+      required: [missionId, preparationAttemptId, missionName, fuelUnits, status]
+      properties:
+        missionId:
+          type: string
+          format: uuid
+        preparationAttemptId:
+          type: string
+          format: uuid
+        missionName:
+          type: string
+        fuelUnits:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [PENDING, PENDING_RECONCILIATION, RESOURCES_RESERVED, REJECTED]
+        reservationResult:
+          $ref: '#/components/schemas/ReservationResult'
+    ReservationResult:
+      type: object
+      description: Present once Mission Control records a terminal Logistics result.
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [RESERVED, REJECTED]
+        reservationId:
+          description: Present for a successful reservation.
+          type: string
+          format: uuid
+        rejectionReason:
+          description: Present for a business rejection, such as insufficient fuel.
+          type: string
+```
+
+#### `contracts/openapi/logistics.yaml`
+
+```yaml
+openapi: 3.1.0
+info:
+  title: ProjectMS Logistics API
+  version: 0.1.0
+servers:
+  - url: http://localhost:8082
+paths:
+  '/internal/reservation-attempts/{attemptId}':
+    put:
+      operationId: reserveFuel
+      summary: Process or replay a fuel reservation attempt
+      description: >-
+        The attempt ID is the idempotency identity. The same ID and payload return
+        the stored result, including a business rejection. The same ID with a
+        different payload returns 409.
+      parameters:
+        - name: attemptId
+          in: path
+          description: The preparationAttemptId supplied by Mission Control.
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [missionId, fuelSku, quantity]
+              properties:
+                missionId:
+                  type: string
+                  format: uuid
+                fuelSku:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+            example:
+              missionId: '4bf01f41-4aa3-4f82-a550-58caaefeba06'
+              fuelSku: FUEL-UNIT
+              quantity: 10
+      responses:
+        '200':
+          description: The persisted reservation result or business rejection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationResult'
+        '400':
+          description: The attempt ID or request body is invalid.
+        '409':
+          description: The attempt ID was already used with a different payload.
+components:
+  schemas:
+    ReservationResult:
+      type: object
+      required: [attemptId, status]
+      properties:
+        attemptId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [RESERVED, REJECTED]
+        reservationId:
+          description: Present for a successful reservation.
+          type: string
+          format: uuid
+        rejectionReason:
+          description: Present for a business rejection, such as insufficient fuel.
+          type: string
+```
+
+#### Load the contracts in Swagger UI
+
+1. Apply the `processResources` task from [section 3.6](#36-m1-java-dependencies) in both builds. Set `from(...)` to `../../contracts/openapi/mission-control.yaml` for Mission Control and `../../contracts/openapi/logistics.yaml` for Logistics. Both builds copy their respective files to `static/openapi.yaml`.
+2. Keep `springdoc.swagger-ui.url` set to `/openapi.yaml` in both application configuration files. Start the services and open <http://localhost:8081/swagger-ui.html> and <http://localhost:8082/swagger-ui.html>. Check that each UI lists the operations from its own contract. The M1 controllers make those operations callable.
+3. Keep the two contracts consistent when implementing the controllers. Logistics returns a persisted business rejection as `200` with `status: REJECTED`. A timeout leaves Mission Control's outcome unknown, so Mission Control returns `202` with `status: PENDING_RECONCILIATION` and the mission lookup URI in `Location`.
 
 ## 4. M1 — Mission Control + Logistics MVP
 

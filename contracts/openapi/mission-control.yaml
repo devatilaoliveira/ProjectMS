@@ -1,0 +1,122 @@
+openapi: 3.1.0
+info:
+  title: ProjectMS Mission Control API
+  version: 0.1.0
+servers:
+  - url: http://localhost:8081
+paths:
+  /missions:
+    post:
+      operationId: createMission
+      summary: Create a mission and prepare its fuel reservation
+      description: >-
+        Replaying the same key and payload returns the existing mission and resumes
+        its saved preparation attempt if it is pending. Reusing the key with a
+        different payload returns 409. A new key after a rejection creates a new mission.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [missionName, fuelUnits]
+              properties:
+                missionName:
+                  type: string
+                  minLength: 1
+                fuelUnits:
+                  type: integer
+                  minimum: 1
+            example:
+              missionName: Lunar Survey 01
+              fuelUnits: 10
+      responses:
+        '201':
+          description: The mission exists and preparation has a terminal result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mission'
+        '202':
+          description: The mission exists and preparation is pending.
+          headers:
+            Location:
+              description: URI for looking up the mission, such as /missions/{missionId}.
+              required: true
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mission'
+        '400':
+          description: The request body or idempotency key is invalid.
+        '409':
+          description: The idempotency key was already used with a different payload.
+  '/missions/{missionId}':
+    get:
+      operationId: getMission
+      summary: Look up a mission and its current preparation attempt
+      parameters:
+        - name: missionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The persisted mission and its current preparation state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mission'
+        '400':
+          description: The mission ID is invalid.
+        '404':
+          description: No mission exists with this ID.
+components:
+  schemas:
+    Mission:
+      type: object
+      required: [missionId, preparationAttemptId, missionName, fuelUnits, status]
+      properties:
+        missionId:
+          type: string
+          format: uuid
+        preparationAttemptId:
+          type: string
+          format: uuid
+        missionName:
+          type: string
+        fuelUnits:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [PENDING, PENDING_RECONCILIATION, RESOURCES_RESERVED, REJECTED]
+        reservationResult:
+          $ref: '#/components/schemas/ReservationResult'
+    ReservationResult:
+      type: object
+      description: Present once Mission Control records a terminal Logistics result.
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [RESERVED, REJECTED]
+        reservationId:
+          description: Present for a successful reservation.
+          type: string
+          format: uuid
+        rejectionReason:
+          description: Present for a business rejection, such as insufficient fuel.
+          type: string

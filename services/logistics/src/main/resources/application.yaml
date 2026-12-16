@@ -1,3 +1,20 @@
+server:
+  port: ${SERVER_PORT:8082}
+
 spring:
   application:
     name: logistics
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:54322/postgres?currentSchema=logistics}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+  flyway:
+    default-schema: logistics
+    schemas: logistics
+    user: ${DB_MIGRATOR_USERNAME:${DB_USERNAME:postgres}}
+    password: ${DB_MIGRATOR_PASSWORD:${DB_PASSWORD:postgres}}
+
+springdoc:
+  swagger-ui:
+    url: /openapi.yaml
+    disable-swagger-default-url: true

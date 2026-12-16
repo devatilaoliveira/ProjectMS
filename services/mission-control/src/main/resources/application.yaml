@@ -1,3 +1,24 @@
+server:
+  port: ${SERVER_PORT:8081}
+
+projectms:
+  logistics:
+    base-url: ${LOGISTICS_BASE_URL:http://localhost:8082}
+
 spring:
   application:
     name: mission-control
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+  flyway:
+    default-schema: mission_control
+    schemas: mission_control
+    user: ${DB_MIGRATOR_USERNAME:${DB_USERNAME:postgres}}
+    password: ${DB_MIGRATOR_PASSWORD:${DB_PASSWORD:postgres}}
+
+springdoc:
+  swagger-ui:
+    url: /openapi.yaml
+    disable-swagger-default-url: true
