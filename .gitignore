@@ -35,3 +35,29 @@ out/
 
 ### VS Code ###
 .vscode/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Local Supabase CLI state
+/supabase/.branches/
+/supabase/.temp/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and temporary files
+logs/
+*.log
+*.log.*
+tmp/
+temp/
+*.tmp
+*.temp
+*.swp
+*.swo
+*~

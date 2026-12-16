@@ -236,23 +236,44 @@ To make the Play button run Gradle's `bootRun` task, open **Run → Edit Configu
 
 ### 3.4 Create the Local Supabase Project
 
-Run from the repository root so the CLI creates `supabase/config.jsonc`:
+#### Start PostgreSQL and Studio for database work
+
+Open Docker Desktop and run the commands below from the repository root. If `supabase/config.jsonc` is missing, run `supabase init` once. If ProjectMS is already running, run `supabase stop` first to apply the new exclusions while preserving local data.
 
 ```powershell
-supabase init
-supabase start
+supabase start --exclude 'kong,gotrue,mailpit,realtime,postgrest,storage-api,imgproxy,edge-runtime,logflare,vector,supavisor'
 supabase status
+supabase db query "select 1;"
 ```
 
-The status output should show local PostgreSQL at `localhost:54322` and Supabase Studio at `http://localhost:54323`. The current CLI creates `config.jsonc`; keep the format it generates. Do not run `supabase link` or commands with `--remote` in this plan: all milestones use only the local stack.
+The query should return `1`. PostgreSQL listens on `localhost:54322`. Open <http://localhost:54323> and run `select 1;` in Studio's SQL Editor to check its database connection.
 
-To stop the stack without deleting data:
+Docker Desktop should show three running ProjectMS containers: `supabase_db_ProjectMS`, `supabase_studio_ProjectMS`, and `supabase_pg_meta_ProjectMS`. Studio uses Postgres Meta for database access. Studio pages for services such as Auth, Storage, and Logs require their corresponding containers. [Supabase CLI startup flags](https://supabase.com/docs/reference/cli/supabase-start) · [Supabase CLI v3.4.0 Studio configuration](https://github.com/supabase/cli/blob/v3.4.0/apps/cli/src/commands/start/services/studio.service.ts)
 
-```powershell
-supabase stop
-```
+#### Stop Supabase
 
-`supabase db reset` recreates the local database from migrations and seeds. Use it intentionally: it deletes local data that is not represented in those files.
+Run `supabase stop` to shut down the stack and preserve your local data. Use `supabase stop --no-backup` only when you intend to delete the local volumes. Use `supabase db reset` when you intend to recreate the database from migrations and seeds. [Supabase CLI stop reference](https://supabase.com/docs/reference/cli/supabase-stop)
+
+#### What the containers do
+
+Mission Control and Logistics require PostgreSQL for JDBC connections and Flyway migrations. Studio and Postgres Meta support browser-based database work. The table uses the CLI service names in parentheses. [Supabase CLI service names](https://supabase.com/docs/reference/cli/supabase-start)
+
+| Container | Needed for ProjectMS? | Utility for the project |
+| --- | --- | --- |
+| PostgreSQL (`supabase_db_ProjectMS`) | **Required** | Hosts the `mission_control` and `logistics` schemas. Both services connect on `localhost:54322`. |
+| Supabase Studio (`studio`) | Optional for developers | Browser interface at `http://localhost:54323` for inspecting tables and running SQL. |
+| Postgres Meta (`postgres-meta`) | Required for Studio database work | Gives Studio access to database metadata and supports its SQL tools. |
+| Kong (`kong`) | Unused by the simulator | Routes requests to the Supabase APIs. The Java services expose their own HTTP endpoints. |
+| PostgREST (`postgrest`) | Unused by the simulator | Exposes database tables and functions over REST. The Java services query PostgreSQL through JDBC. |
+| Supabase Auth / GoTrue (`gotrue`) | Unused by the simulator | Manages user sign-in, sessions, and tokens. The simulator has no Supabase sign-in flow. |
+| Mailpit (`mailpit`) | Unused by the simulator | Captures local test email, such as signup or password reset messages. |
+| Realtime (`realtime`) | Unused by the simulator | Streams database changes over WebSockets. The plan uses Kafka for service events starting in M5. |
+| Storage API (`storage-api`) | Unused by the simulator | Manages uploaded files in buckets. The simulator stores its data in PostgreSQL tables. |
+| Image proxy (`imgproxy`) | Unused by the simulator | Resizes images served by Supabase Storage. |
+| Edge Runtime (`edge-runtime`) | Unused by the simulator | Runs Supabase Edge Functions. Simulator logic runs in the Spring Boot services. |
+| Logflare (`logflare`) | Optional for developers | Stores local Supabase service logs for viewing in Studio. |
+| Vector (`vector`) | Optional for developers | Collects Supabase container logs and forwards them to Logflare. |
+| Supavisor (`supavisor`) | Disabled in local config | Pools database connections. The JDBC configuration connects directly to PostgreSQL. |
 
 ### 3.5 First Files to Edit
 
@@ -262,7 +283,7 @@ Create or update these files before implementing the domain:
 |---|---|
 | `README.md` | Project goal, services, local prerequisites, start/stop commands, links to both plans, and local Swagger UI URLs |
 | `.gitignore` | Ignore local secrets (`.env`, `.env.*` except `.env.example`), Gradle caches/build output, local Supabase state, IDE/OS files, logs, and temporary files |
-| `.env.example` | Expected variable names; no real tokens or passwords |
+| `services/mission-control/environment/.env.example`, `services/logistics/environment/.env.example` | Working defaults for a fresh local Supabase instance. Supply production credentials through the deployment platform's secret store. |
 | `contracts/openapi/mission-control.yaml` | `POST /missions`, `GET /missions/{missionId}`, errors, and the idempotency key |
 | `contracts/openapi/logistics.yaml` | `PUT /internal/reservation-attempts/{attemptId}`, reservation/rejection results, and conflicts |
 | `services/mission-control/build.gradle` | Plugins, dependencies, Java 25 toolchain, JUnit, NullAway, Swagger UI, and OpenAPI resource-copy task |
@@ -271,6 +292,44 @@ Create or update these files before implementing the domain:
 | `.../src/main/java/.../*Application.java` | Initializr-generated main class; no mission/reservation logic yet |
 | `.../src/main/java/.../package-info.java` | JSpecify `@NullMarked` for packages checked by NullAway |
 | `supabase/config.jsonc` | Local configuration generated by the Supabase CLI |
+
+#### Local environment examples
+
+Create and commit one `.env.example` in each service's `environment/` folder. Each service runs in its own process and uses the same variable names, with its own port and database schema.
+
+In `services/mission-control/environment/.env.example`, use the following values.
+
+```dotenv
+SERVER_PORT=8081
+DB_URL=jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control
+DB_USERNAME=postgres
+DB_PASSWORD=postgres
+LOGISTICS_BASE_URL=http://localhost:8082
+```
+
+In `services/logistics/environment/.env.example`, use the following values.
+
+```dotenv
+SERVER_PORT=8082
+DB_URL=jdbc:postgresql://localhost:54322/postgres?currentSchema=logistics
+DB_USERNAME=postgres
+DB_PASSWORD=postgres
+```
+
+| Variable | Why it is needed |
+| --- | --- |
+| `SERVER_PORT` | Gives each service its own HTTP port so both can run at the same time. |
+| `DB_URL` | Points JDBC to the local PostgreSQL database. The `currentSchema` parameter selects the service's schema. |
+| `DB_USERNAME` and `DB_PASSWORD` | Use the disposable defaults for a fresh local Supabase database. Check `supabase status` if your local credentials differ. |
+| `LOGISTICS_BASE_URL` | Tells Mission Control where to send reservation requests. |
+
+Spring Boot reads the variables from the service process environment. The `.env.example` files document the values. Set them in each PowerShell terminal with `$env:NAME = 'value'` before running `.\gradlew.bat bootRun`, as shown in [section 4.4](#44-run-both-services). Keep personal overrides in an ignored file such as `.env.local` if you need to save them. [Spring Boot externalized configuration](https://docs.spring.io/spring-boot/reference/features/external-config.html)
+
+#### Production configuration
+
+Set ports and service URLs through the deployment configuration. Supply database credentials at runtime through the hosting platform's secret store or a server-side secret manager. If GitHub Actions performs the deployment, use environment secrets to pass credentials to the deployment target. Keep the example files limited to local defaults. When the deployment uses separate database roles, supply `DB_MIGRATOR_USERNAME` and `DB_MIGRATOR_PASSWORD` to Flyway and `DB_USERNAME` and `DB_PASSWORD` to the application. [GitHub Actions secrets](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions)
+
+#### Java package annotations
 
 Minimum contents for each `package-info.java` package checked by NullAway:
 
@@ -469,11 +528,7 @@ Configure Mission Control's `RestClient` with explicit connection and read timeo
 
 ### 4.4 Run Both Services
 
-In an initial terminal at the project root, start Supabase if it is not already running:
-
-```powershell
-supabase start
-```
+Start PostgreSQL and Studio from the repository root using the command in [section 3.4](#34-create-the-local-supabase-project).
 
 When creating the database from scratch, follow this order: run `supabase migration up` for the schemas; start Logistics once so Flyway creates its tables; run the fixture; then start Logistics and Mission Control. Reserve `supabase db reset` for intentionally recreating local state. After a reset, reapply the migration, start the services so Flyway can run, and apply the fixture again.
 
@@ -860,7 +915,6 @@ Finish each extension with a recorded decision: which problem it solved, what ad
 ProjectMS/
 ├── README.md
 ├── .gitignore
-├── .env.example
 ├── contracts/
 │   └── openapi/
 │       ├── mission-control.yaml
@@ -876,6 +930,8 @@ ProjectMS/
 │       └── <timestamp>_create_service_schemas.sql
 └── services/
     ├── mission-control/
+    │   ├── environment/
+    │   │   └── .env.example
     │   ├── gradlew.bat
     │   ├── build.gradle
     │   └── src/
@@ -884,6 +940,8 @@ ProjectMS/
     │       ├── main/resources/db/migration/V1__create_missions_and_preparation_attempts.sql
     │       └── test/java/dev/projectms/missioncontrol/...
     └── logistics/
+        ├── environment/
+        │   └── .env.example
         ├── gradlew.bat
         ├── build.gradle
         └── src/
