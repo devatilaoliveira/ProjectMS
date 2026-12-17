@@ -35,6 +35,12 @@ Once the MVP database and service configuration are in place, start each service
 
 Press `Ctrl+C` in each service terminal to stop it. From the repository root, run `supabase stop` to stop the local database and Studio while preserving local data.
 
+## IntelliJ IDEA SQL setup
+
+Both services use PostgreSQL. If IntelliJ reports **SQL dialect is not configured** inside a Java SQL string, open **Settings → Languages & Frameworks → SQL Dialects** and set **Project SQL Dialect** to **PostgreSQL**. This applies to the whole project, so you can set it once for all queries. [IntelliJ SQL dialect settings](https://www.jetbrains.com/help/idea/settings-languages-sql-dialects.html)
+
+The dialect lets IntelliJ check PostgreSQL syntax. For table and column completion, [connect IntelliJ to local PostgreSQL](plans/mission-simulator/implementation-step-by-step.md#optional-postgresql-connection-in-intellij-idea), select `mission_control` and `logistics` in the data source's **Schemas** tab, and refresh the connection after migrations create the tables.
+
 ## Project plans
 
 - [Architecture and learning roadmap](plans/mission-simulator/architecture-and-learning-roadmap.md)
