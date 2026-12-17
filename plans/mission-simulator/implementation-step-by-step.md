@@ -691,17 +691,286 @@ supabase migration up
 
 In the MVP, initial local authentication uses the default administrative user only to reduce setup effort. Each application points to its own schema, and Flyway creates objects only in that schema. In M6, replace this with dedicated migration and runtime roles that have minimum permissions. Document this limitation in the README and architecture plan.
 
+#### Optional PostgreSQL connection in IntelliJ IDEA
+
+With local Supabase running, open IntelliJ's **Database** tool window and choose **+ → Data Source → PostgreSQL**. Use these settings for the local ProjectMS database. If you changed the port or credentials, use the values from `supabase status`. [IntelliJ PostgreSQL setup](https://www.jetbrains.com/help/idea/postgresql.html)
+
+| Field | Local value |
+| --- | --- |
+| Name | `ProjectMS Local` |
+| Host | `localhost` |
+| Port | `54322` |
+| Database | `postgres` |
+| User | `postgres` |
+| Password | `postgres` |
+| JDBC URL | `jdbc:postgresql://localhost:54322/postgres` |
+
+Click **Download missing driver files** if prompted, then **Test Connection**. After applying the migration, open the data source's **Schemas** tab and select `mission_control` and `logistics` so both appear in the Database tool window. Use the IDE connection to browse the database and keep using `supabase migration up` to apply the SQL file and record it in Supabase's migration history. [IntelliJ data sources](https://www.jetbrains.com/help/idea/managing-data-sources.html)
+
+#### Verify the schemas in the IDE or Studio
+
+In Studio at <http://localhost:54323>, use the Table Editor's schema dropdown to switch from `public` to `mission_control` or `logistics`. All three are separate schemas within the `postgres` database. The SQL below works in an IntelliJ query console or in Studio's SQL Editor. [PostgreSQL schemas and search path](https://www.postgresql.org/docs/17/ddl-schemas.html)
+
+```sql
+select current_schema();
+
+select schema_name
+from information_schema.schemata
+where schema_name in ('mission_control', 'logistics')
+order by schema_name;
+```
+
+The first query may return `public`. That is normal for the current IDE or Studio session. Each Spring Boot service sets its own schema through `currentSchema` in its JDBC URL. The second query should return `logistics` and `mission_control`. At this step, the schemas can be empty or contain Flyway's `flyway_schema_history` table if the services have already run. The service migrations in sections 4.2 and 4.3 create the application tables. [Flyway schema history](https://documentation.red-gate.com/flyway/flyway-concepts/migrations/flyway-schema-history-table)
+
 ### 4.2 Implement Logistics First
 
-File order:
+Logistics accepts a reservation attempt ID and a request containing `missionId`, `fuelSku`, and `quantity`. A fresh attempt either deducts inventory and creates one reservation or saves a rejection. A retry with the same ID and fields returns the saved result. A retry with different fields returns `409 Conflict`. [Logistics OpenAPI contract](../../contracts/openapi/logistics.yaml) · [Idempotency keys lesson](lessons/idempotency-key.md)
 
-1. `services/logistics/src/main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql` — inventory, attempt, and reservation tables; unique `attempt_id`.
-2. `.../domain/ReservationResult.java` and `.../domain/ReservationService.java` — reservation and rejection rules.
-3. `.../persistence/InventoryRepository.java` — parameterized SQL and a local transaction.
-4. `.../api/ReservationController.java` — `PUT /internal/reservation-attempts/{attemptId}` and request validation.
-5. JUnit tests for sufficient balance, insufficient balance, concurrent replay of the same ID, and reusing an ID with a different payload.
+#### 1. Create the tables
 
-Create `scripts/dev/seed-logistics.sql` with local inventory and sufficient fuel. This is development DML, not a schema migration; run it through the CLI after Logistics has created its Flyway tables. Initial contents:
+Put this SQL in `services/logistics/src/main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql` before applying `V1`. If Flyway already applied the empty `V1`, put the SQL in a new `V2__create_inventory_and_reservation_attempts.sql` and preserve the applied file. [Flyway lesson](lessons/flyway.md)
+
+```sql
+create table logistics.inventory_items (
+    sku text primary key,
+    available_quantity integer not null check (available_quantity >= 0)
+);
+
+create table logistics.reservation_attempts (
+    attempt_id uuid primary key,
+    mission_id uuid not null,
+    fuel_sku text not null,
+    quantity integer not null check (quantity > 0),
+    rejection_reason text
+);
+
+create table logistics.reservations (
+    reservation_id uuid primary key,
+    attempt_id uuid not null unique references logistics.reservation_attempts (attempt_id)
+);
+```
+
+The attempt row preserves the three original request fields for replay. `attempt_id` is unique, so only one transaction can claim an attempt. A successful attempt has one row in `reservations`. A rejected attempt stores its reason in `reservation_attempts`. `mission_id` is an identifier received over HTTP. Logistics owns its tables and has no foreign key into Mission Control's schema.
+
+#### 2. Add the Java packages and result type
+
+Create `domain`, `domain/dto`, `persistence`, and `api` under `services/logistics/src/main/java/dev/projectms/logistics/`. Give each package its own `package-info.java` as in [section 3.5](#35-first-files-to-edit). The `domain/dto/package-info.java` file contains the following annotation and declaration. Use the corresponding package name for the other three files. The annotation on `domain` applies to that package, so `domain.dto` declares its own.
+
+```java
+@org.jspecify.annotations.NullMarked
+package dev.projectms.logistics.domain.dto;
+```
+
+In `domain/dto/ReservationResult.java`, define the output shared by the service and controller. A successful response includes `reservationId`. A rejection includes `rejectionReason`.
+
+```java
+package dev.projectms.logistics.domain.dto;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record ReservationResult(
+        UUID attemptId,
+        Status status,
+        @Nullable UUID reservationId,
+        @Nullable String rejectionReason) {
+
+    public enum Status { RESERVED, REJECTED }
+
+    public static ReservationResult reserved(UUID attemptId, UUID reservationId) {
+        return new ReservationResult(attemptId, Status.RESERVED, reservationId, null);
+    }
+
+    public static ReservationResult rejected(UUID attemptId, String reason) {
+        return new ReservationResult(attemptId, Status.REJECTED, null, reason);
+    }
+}
+```
+
+#### 3. Write the SQL repository
+
+In `persistence/InventoryRepository.java`, use `JdbcTemplate` for parameterized statements. The `UPDATE` checks the balance and deducts the quantity in one statement. If two attempts compete for the last fuel, PostgreSQL rechecks the condition against the updated balance before the second deduction. [PostgreSQL Read Committed isolation](https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED)
+
+```java
+package dev.projectms.logistics.persistence;
+
+import dev.projectms.logistics.domain.dto.ReservationResult;
+import java.util.Objects;
+import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class InventoryRepository {
+    private final JdbcTemplate jdbc;
+
+    public InventoryRepository(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public boolean claimAttempt(UUID attemptId, UUID missionId, String fuelSku, int quantity) {
+        return jdbc.update("""
+                insert into logistics.reservation_attempts (attempt_id, mission_id, fuel_sku, quantity)
+                values (?, ?, ?, ?)
+                on conflict (attempt_id) do nothing
+                """, attemptId, missionId, fuelSku, quantity) == 1;
+    }
+
+    public boolean deductInventory(String fuelSku, int quantity) {
+        return jdbc.update("""
+                update logistics.inventory_items
+                set available_quantity = available_quantity - ?
+                where sku = ? and available_quantity >= ?
+                """, quantity, fuelSku, quantity) == 1;
+    }
+
+    public void saveReservation(UUID attemptId, UUID reservationId) {
+        jdbc.update("""
+                insert into logistics.reservations (attempt_id, reservation_id)
+                values (?, ?)
+                """, attemptId, reservationId);
+    }
+
+    public void saveRejection(UUID attemptId, String reason) {
+        jdbc.update("""
+                update logistics.reservation_attempts
+                set rejection_reason = ?
+                where attempt_id = ?
+                """, reason, attemptId);
+    }
+
+    public StoredAttempt getAttempt(UUID attemptId) {
+        return Objects.requireNonNull(jdbc.queryForObject("""
+                select a.mission_id, a.fuel_sku, a.quantity, a.rejection_reason, r.reservation_id
+                from logistics.reservation_attempts a
+                left join logistics.reservations r on r.attempt_id = a.attempt_id
+                where a.attempt_id = ?
+                """, (row, rowNumber) -> {
+            UUID reservationId = row.getObject("reservation_id", UUID.class);
+            ReservationResult result = reservationId != null
+                    ? ReservationResult.reserved(attemptId, reservationId)
+                    : ReservationResult.rejected(attemptId,
+                            Objects.requireNonNull(row.getString("rejection_reason")));
+            return new StoredAttempt(
+                    Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+                    Objects.requireNonNull(row.getString("fuel_sku")),
+                    row.getInt("quantity"),
+                    result);
+        }, attemptId));
+    }
+
+    public record StoredAttempt(UUID missionId, String fuelSku, int quantity, ReservationResult result) {}
+}
+```
+
+#### 4. Reserve fuel in one transaction
+
+In `domain/ReservationService.java`, keep the claim, deduction, and saved outcome in the same transaction. A concurrent insert with the same attempt ID waits for the claiming transaction to finish. If the first transaction commits, the second request reads the saved result in a separate SQL statement. If the first rolls back, the second can claim the attempt. A saved rejection is a normal result and commits with its attempt. [PostgreSQL transaction visibility and conflict handling](https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED)
+
+```java
+package dev.projectms.logistics.domain;
+
+import dev.projectms.logistics.domain.dto.ReservationResult;
+import dev.projectms.logistics.persistence.InventoryRepository;
+import java.util.UUID;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class ReservationService {
+    private final InventoryRepository inventory;
+
+    public ReservationService(InventoryRepository inventory) {
+        this.inventory = inventory;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public ReservationResult reserve(UUID attemptId, UUID missionId, String fuelSku, int quantity) {
+        if (!inventory.claimAttempt(attemptId, missionId, fuelSku, quantity)) {
+            var saved = inventory.getAttempt(attemptId);
+            if (!saved.missionId().equals(missionId)
+                    || !saved.fuelSku().equals(fuelSku)
+                    || saved.quantity() != quantity) {
+                throw new AttemptConflictException();
+            }
+            return saved.result();
+        }
+
+        if (!inventory.deductInventory(fuelSku, quantity)) {
+            String reason = "Insufficient inventory for " + fuelSku;
+            inventory.saveRejection(attemptId, reason);
+            return ReservationResult.rejected(attemptId, reason);
+        }
+
+        UUID reservationId = UUID.randomUUID();
+        inventory.saveReservation(attemptId, reservationId);
+        return ReservationResult.reserved(attemptId, reservationId);
+    }
+
+    public static final class AttemptConflictException extends RuntimeException {}
+}
+```
+
+A conditional update that changes zero rows means the requested SKU is absent or has insufficient stock. Both cases produce a persisted business rejection in this MVP. If an SQL error occurs after deduction but before saving the reservation, the transaction rolls back the deduction and the attempt together. [PostgreSQL transactions](https://www.postgresql.org/docs/17/tutorial-transactions.html)
+
+#### 5. Expose the endpoint
+
+In `api/ReservationController.java`, bind and validate the path and body. A boxed `Integer` lets validation distinguish a missing quantity from an explicit zero. A valid business outcome returns `200 OK`, and the handler maps an incompatible replay to `409 Conflict`. [Spring MVC request body validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/requestbody.html)
+
+```java
+package dev.projectms.logistics.api;
+
+import dev.projectms.logistics.domain.ReservationService;
+import dev.projectms.logistics.domain.dto.ReservationResult;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+import java.util.UUID;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class ReservationController {
+    private final ReservationService reservations;
+
+    public ReservationController(ReservationService reservations) {
+        this.reservations = reservations;
+    }
+
+    @PutMapping("/internal/reservation-attempts/{attemptId}")
+    public ReservationResult reserve(
+            @PathVariable("attemptId") UUID attemptId,
+            @Valid @RequestBody ReservationRequest request) {
+        return reservations.reserve(
+                attemptId,
+                request.missionId(),
+                request.fuelSku(),
+                request.quantity());
+    }
+
+    @ExceptionHandler(ReservationService.AttemptConflictException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public void attemptConflict() {}
+
+    public record ReservationRequest(
+            @NotNull UUID missionId,
+            @NotNull @Size(min = 1) String fuelSku,
+            @NotNull @Positive Integer quantity) {}
+}
+```
+
+#### 6. Seed stock and verify the behavior
+
+Keep the development fixture in `services/logistics/db/seed-logistics.sql`. Run it after Flyway creates the tables, using the command in [section 4.4](#44-run-both-services). On a fresh database it adds 100 units. Running it again leaves the existing balance intact.
 
 ```sql
 insert into logistics.inventory_items (sku, available_quantity)
@@ -709,11 +978,23 @@ values ('FUEL-UNIT', 100)
 on conflict (sku) do nothing;
 ```
 
-An administrative inventory API is outside the MVP.
+With Logistics running, open <http://localhost:8082/swagger-ui.html> and try `PUT /internal/reservation-attempts/{attemptId}`. Generate a UUID for the path and use a body such as this one.
 
-In the Logistics transaction, first acquire the attempt through its unique key, for example with `INSERT ... ON CONFLICT DO NOTHING`. If another request already acquired the same key, reload and return its persisted payload/result; return `409` if the payload does not match. Only the request that acquired the key may deduct the balance. Use a conditional update (`available_quantity >= quantity`) for the deduction, and write the attempt, reservation, and result in the same local commit. Do not rely only on `SELECT` followed by `UPDATE`: concurrent requests can observe stale state.
+```json
+{"missionId":"4bf01f41-4aa3-4f82-a550-58caaefeba06","fuelSku":"FUEL-UNIT","quantity":10}
+```
 
-Stable MVP table names: `logistics.inventory_items`, `logistics.reservation_attempts`, `logistics.reservations`, `mission_control.missions`, and `mission_control.preparation_attempts`. Use UUID primary keys and `UNIQUE` idempotency keys; this also avoids transferring sequences when creating roles in M6.
+Use the following cases for the manual check and for JUnit integration tests against PostgreSQL. Give each test a fresh SKU with the stated starting balance and generate its own attempt IDs. For the simultaneous cases, start both requests from separate threads before waiting for either result. Query `inventory_items`, `reservation_attempts`, and `reservations` afterward to verify the database state.
+
+| Case | Expected result |
+| --- | --- |
+| Reserve 10 from a balance of 100 | `200 RESERVED` with a reservation ID. Balance becomes 90. One attempt and one reservation are saved. |
+| Repeat the same ID and body | The same reservation ID is returned. Balance remains 90. |
+| Repeat the same ID with quantity 20 | `409 Conflict`. The stored attempt and balance stay unchanged. |
+| Request 110 from a balance of 100, then replay it | Both responses are `200 REJECTED` with the same reason. Balance remains 100. One attempt and zero reservations are saved. |
+| Send two simultaneous requests with the same new ID and a quantity of 10 | Both return the same reservation ID. Balance decreases by 10 once. |
+| Send two different attempt IDs for 10 units each against a balance of 10 | One reserves and one rejects. The final balance is zero. |
+| Omit `quantity` or send zero | `400 Bad Request`. No attempt or reservation is saved. |
 
 ### 4.3 Implement Mission Control
 
@@ -735,7 +1016,7 @@ Configure Mission Control's `RestClient` with explicit connection and read timeo
 
 Start PostgreSQL and Studio from the repository root using the command in [section 3.4](#34-create-the-local-supabase-project).
 
-When creating the database from scratch, follow this order: run `supabase migration up` for the schemas; start Logistics once so Flyway creates its tables; run the fixture; then start Logistics and Mission Control. Reserve `supabase db reset` for intentionally recreating local state. After a reset, reapply the migration, start the services so Flyway can run, and apply the fixture again.
+For a fresh database, apply the schema migration in [section 4.1](#41-create-the-mvp-schemas). Start Logistics so Flyway creates its tables, load the fixture, and then start Mission Control. Follow that sequence again after intentionally resetting the local database.
 
 Terminal 1: start Logistics:
 
@@ -748,10 +1029,10 @@ $env:DB_PASSWORD = 'postgres'
 .\gradlew.bat bootRun
 ```
 
-When the log shows that Logistics Flyway migrations have completed, run the fixture from another PowerShell terminal at the repository root:
+When the log shows that Logistics Flyway migrations have completed, run the fixture from another PowerShell terminal at the repository root. Use your local database password when `psql` prompts. If you use IntelliJ or Studio instead, connect to the local database and execute the SQL from the same file.
 
 ```powershell
-supabase db query --file scripts/dev/seed-logistics.sql
+psql -h localhost -p 54322 -U postgres -d postgres -v ON_ERROR_STOP=1 -f services/logistics/db/seed-logistics.sql
 ```
 
 Terminal 2: start Mission Control in another PowerShell window:
@@ -1145,12 +1426,22 @@ ProjectMS/
     │       ├── main/resources/db/migration/V1__create_missions_and_preparation_attempts.sql
     │       └── test/java/dev/projectms/missioncontrol/...
     └── logistics/
+        ├── db/
+        │   └── seed-logistics.sql
         ├── environment/
         │   └── .env.example
         ├── gradlew.bat
         ├── build.gradle
         └── src/
-            ├── main/java/dev/projectms/logistics/...
+            ├── main/java/dev/projectms/logistics/
+            │   ├── api/
+            │   ├── domain/
+            │   │   ├── dto/
+            │   │   │   ├── ReservationResult.java
+            │   │   │   └── package-info.java
+            │   │   ├── ReservationService.java
+            │   │   └── package-info.java
+            │   └── persistence/
             ├── main/resources/application.yml
             ├── main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql
             └── test/java/dev/projectms/logistics/...
