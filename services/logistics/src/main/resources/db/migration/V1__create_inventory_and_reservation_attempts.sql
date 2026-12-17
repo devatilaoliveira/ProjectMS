@@ -12,6 +12,6 @@ create table logistics.reservation_attempts (
 );
 
 create table logistics.reservations (
-    reservation_id uuid primary key,
+    reservation_id uuid primary key default gen_random_uuid(),
     attempt_id uuid not null unique references logistics.reservation_attempts (attempt_id)
 );

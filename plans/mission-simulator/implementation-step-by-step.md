@@ -728,7 +728,7 @@ Logistics accepts a reservation attempt ID and a request containing `missionId`,
 
 #### 1. Create the tables
 
-Put this SQL in `services/logistics/src/main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql` before applying `V1`. If Flyway already applied the empty `V1`, put the SQL in a new `V2__create_inventory_and_reservation_attempts.sql` and preserve the applied file. [Flyway lesson](lessons/flyway.md)
+Put this SQL in `services/logistics/src/main/resources/db/migration/V1__create_inventory_and_reservation_attempts.sql`. For this local fresh start, update `V1` directly. If Flyway already ran the previous `V1` on your disposable local database, use the [local reset in section 4.4](#rebuild-the-local-database-from-scratch) before restarting Logistics. Preserve applied versions when working with a shared database. [Flyway lesson](lessons/flyway.md)
 
 ```sql
 create table logistics.inventory_items (
@@ -745,12 +745,12 @@ create table logistics.reservation_attempts (
 );
 
 create table logistics.reservations (
-    reservation_id uuid primary key,
+    reservation_id uuid primary key default gen_random_uuid(),
     attempt_id uuid not null unique references logistics.reservation_attempts (attempt_id)
 );
 ```
 
-The attempt row preserves the three original request fields for replay. `attempt_id` is unique, so only one transaction can claim an attempt. A successful attempt has one row in `reservations`. A rejected attempt stores its reason in `reservation_attempts`. `mission_id` is an identifier received over HTTP. Logistics owns its tables and has no foreign key into Mission Control's schema.
+The attempt row preserves the three original request fields for replay. `attempt_id` is unique, so only one transaction can claim an attempt. A successful attempt has one row in `reservations`. PostgreSQL generates that row's `reservation_id` when the `INSERT` omits it. The `attempt_id` still comes from the caller and identifies the operation across retries. A rejected attempt stores its reason in `reservation_attempts`. `mission_id` is an identifier received over HTTP. Logistics owns its tables and has no foreign key into Mission Control's schema. [PostgreSQL UUID generation](https://www.postgresql.org/docs/17/functions-uuid.html)
 
 #### 2. Add the Java packages and result type
 
@@ -791,7 +791,7 @@ public record ReservationResult(
 
 #### 3. Write the SQL repository
 
-In `persistence/InventoryRepository.java`, use `JdbcTemplate` for parameterized statements. The `UPDATE` checks the balance and deducts the quantity in one statement. If two attempts compete for the last fuel, PostgreSQL rechecks the condition against the updated balance before the second deduction. [PostgreSQL Read Committed isolation](https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED)
+In `persistence/InventoryRepository.java`, use `JdbcTemplate` for parameterized statements. The `UPDATE` checks the balance and deducts the quantity in one statement. If two attempts compete for the last fuel, PostgreSQL rechecks the condition against the updated balance before the second deduction. The reservation `INSERT` uses `RETURNING` to give Java the database-generated ID in the same statement. [PostgreSQL Read Committed isolation](https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED) · [PostgreSQL `INSERT`](https://www.postgresql.org/docs/17/sql-insert.html)
 
 ```java
 package dev.projectms.logistics.persistence;
@@ -826,11 +826,12 @@ public class InventoryRepository {
                 """, quantity, fuelSku, quantity) == 1;
     }
 
-    public void saveReservation(UUID attemptId, UUID reservationId) {
-        jdbc.update("""
-                insert into logistics.reservations (attempt_id, reservation_id)
-                values (?, ?)
-                """, attemptId, reservationId);
+    public UUID saveReservation(UUID attemptId) {
+        return Objects.requireNonNull(jdbc.queryForObject("""
+                insert into logistics.reservations (attempt_id)
+                values (?)
+                returning reservation_id
+                """, UUID.class, attemptId));
     }
 
     public void saveRejection(UUID attemptId, String reason) {
@@ -905,8 +906,7 @@ public class ReservationService {
             return ReservationResult.rejected(attemptId, reason);
         }
 
-        UUID reservationId = UUID.randomUUID();
-        inventory.saveReservation(attemptId, reservationId);
+        UUID reservationId = inventory.saveReservation(attemptId);
         return ReservationResult.reserved(attemptId, reservationId);
     }
 
@@ -988,7 +988,7 @@ Use the following cases for the manual check and for JUnit integration tests aga
 
 | Case | Expected result |
 | --- | --- |
-| Reserve 10 from a balance of 100 | `200 RESERVED` with a reservation ID. Balance becomes 90. One attempt and one reservation are saved. |
+| Reserve 10 from a balance of 100 | `200 RESERVED` with the UUID generated by PostgreSQL. Balance becomes 90. One attempt and one reservation are saved. |
 | Repeat the same ID and body | The same reservation ID is returned. Balance remains 90. |
 | Repeat the same ID with quantity 20 | `409 Conflict`. The stored attempt and balance stay unchanged. |
 | Request 110 from a balance of 100, then replay it | Both responses are `200 REJECTED` with the same reason. Balance remains 100. One attempt and zero reservations are saved. |
@@ -1016,7 +1016,17 @@ Configure Mission Control's `RestClient` with explicit connection and read timeo
 
 Start PostgreSQL and Studio from the repository root using the command in [section 3.4](#34-create-the-local-supabase-project).
 
-For a fresh database, apply the schema migration in [section 4.1](#41-create-the-mvp-schemas). Start Logistics so Flyway creates its tables, load the fixture, and then start Mission Control. Follow that sequence again after intentionally resetting the local database.
+For a fresh database, apply the schema migration in [section 4.1](#41-create-the-mvp-schemas). Start Logistics so Flyway creates its tables, load the fixture, and then start Mission Control.
+
+#### Rebuild the local database from scratch
+
+Stop both Spring Boot processes before resetting. Keep local Supabase running and run the following command from the repository root. This discards the local database contents, including application data and Flyway history, and reapplies the schema migrations in `supabase/migrations/`. [Supabase CLI `db reset`](https://supabase.com/docs/reference/cli/supabase-db-reset)
+
+```powershell
+supabase db reset --no-seed
+```
+
+After the reset, start Logistics using the steps below so Flyway runs the updated `V1`. Load the Logistics fixture once the tables exist, then start Mission Control. The fixture runs separately because its table is created by Flyway when Logistics starts.
 
 Terminal 1: start Logistics:
 

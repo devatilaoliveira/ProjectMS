@@ -32,11 +32,12 @@ public class InventoryRepository {
       """, quantity, fuelSku, quantity) == 1;
   }
 
-  public void saveReservation(UUID attemptId, UUID reservationId) {
-    jdbc.update("""
-      insert into logistics.reservations (attempt_id, reservation_id)
-      values (?, ?)
-      """, attemptId, reservationId);
+  public UUID saveReservation(UUID attemptId) {
+    return Objects.requireNonNull(jdbc.queryForObject("""
+      insert into logistics.reservations (attempt_id)
+      values (?)
+      returning reservation_id
+      """, UUID.class, attemptId));
   }
 
   public void saveRejection(UUID attemptId, String reason) {
@@ -55,8 +56,15 @@ public class InventoryRepository {
       where a.attempt_id = ?
       """, (row, rowNumber) -> {
       UUID reservationId = row.getObject("reservation_id", UUID.class);
-      ReservationResult result = reservationId != null ? ReservationResult.reserved(attemptId, reservationId) : ReservationResult.rejected(attemptId, Objects.requireNonNull(row.getString("rejection_reason")));
-      return new StoredAttempt(Objects.requireNonNull(row.getObject("mission_id", UUID.class)), Objects.requireNonNull(row.getString("fuel_sku")), row.getInt("quantity"), result);
+      ReservationResult result = reservationId != null
+        ? ReservationResult.reserved(attemptId, reservationId)
+        : ReservationResult.rejected(attemptId,
+        Objects.requireNonNull(row.getString("rejection_reason")));
+      return new StoredAttempt(
+        Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+        Objects.requireNonNull(row.getString("fuel_sku")),
+        row.getInt("quantity"),
+        result);
     }, attemptId));
   }
 
