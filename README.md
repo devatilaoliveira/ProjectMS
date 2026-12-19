@@ -17,14 +17,14 @@ The repository currently contains the two Spring Boot starter projects. The Swag
 
 ## Run locally
 
-From the repository root, run `supabase init` once if `supabase/config.jsonc` is missing. Run the following commands to start PostgreSQL and Supabase Studio and see their connection details.
+From the repository root, run `supabase init` once if `supabase/config.jsonc` is missing. ProjectMS uses ports `15432` (PostgreSQL) and `15433` (Studio), configured under `db.port` and `studio.port` in `supabase/config.jsonc`. These are outside the default Windows dynamic TCP port range (49152-65535), where virtual networking can reserve port blocks. If initializing a new configuration, set these two ports before starting Supabase. Run the following commands to start PostgreSQL and Supabase Studio and see their connection details.
 
 ```powershell
 supabase start --exclude 'kong,gotrue,mailpit,realtime,postgrest,storage-api,imgproxy,edge-runtime,logflare,vector,supavisor'
 supabase status
 ```
 
-PostgreSQL listens on `localhost:54322`. Studio opens at <http://localhost:54323>. If the local stack is already running with different services, run `supabase stop` before starting it with the exclusions above.
+PostgreSQL listens on `localhost:15432`. Studio opens at <http://localhost:15433>. If the local stack is already running with different services, run `supabase stop` before starting it with the exclusions above.
 
 Each service keeps its local defaults in an `environment/.env.example` template. Set the values in that service's PowerShell terminal before starting it.
 

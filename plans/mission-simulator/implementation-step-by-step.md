@@ -28,7 +28,7 @@ Use Eclipse Temurin 25 LTS for local development and the application containers.
 
 ### Supabase and Data Isolation
 
-The local Supabase database is PostgreSQL, accessible through JDBC at `localhost:54322`. In the MVP, services have separate schemas and Flyway migrations but share one database instance and initially use one local development credential. This keeps the first integration small. **Do not publish this configuration or reuse the local credential.** In M6, create distinct PostgreSQL roles, grant each access only to its own schema, and load local passwords from environment variables. An optional later milestone can create a separate database/project per service to demonstrate stricter isolation.
+The local Supabase database is PostgreSQL, accessible through JDBC at `localhost:15432`. In the MVP, services have separate schemas and Flyway migrations but share one database instance and initially use one local development credential. This keeps the first integration small. **Do not publish this configuration or reuse the local credential.** In M6, create distinct PostgreSQL roles, grant each access only to its own schema, and load local passwords from environment variables. An optional later milestone can create a separate database/project per service to demonstrate stricter isolation.
 
 > **Term — database per service:** Each service owns the data and migrations that represent its domain. This is an ownership rule, not necessarily one physical server per service. The MVP's schema-per-service arrangement respects ownership but does not provide complete isolation through dedicated databases and users. In particular, Logistics must not query Mission Control tables or vice versa.
 
@@ -238,7 +238,7 @@ To make the Play button run Gradle's `bootRun` task, open **Run → Edit Configu
 
 #### Start PostgreSQL and Studio for database work
 
-Open Docker Desktop and run the commands below from the repository root. If `supabase/config.jsonc` is missing, run `supabase init` once. If ProjectMS is already running, run `supabase stop` first to apply the new exclusions while preserving local data.
+Open Docker Desktop and run the commands below from the repository root. If `supabase/config.jsonc` is missing, run `supabase init` once. If ProjectMS is already running, run `supabase stop` first to apply the new exclusions while preserving local data. In `supabase/config.jsonc`, set `db.port` to `15432` and `studio.port` to `15433` before starting. These ports are outside the default Windows dynamic TCP range (49152-65535), avoiding conflicts with dynamically excluded ports. The repository configuration already includes these values.
 
 ```powershell
 supabase start --exclude 'kong,gotrue,mailpit,realtime,postgrest,storage-api,imgproxy,edge-runtime,logflare,vector,supavisor'
@@ -246,7 +246,7 @@ supabase status
 supabase db query "select 1;"
 ```
 
-The query should return `1`. PostgreSQL listens on `localhost:54322`. Open <http://localhost:54323> and run `select 1;` in Studio's SQL Editor to check its database connection.
+The query should return `1`. PostgreSQL listens on `localhost:15432`. Open <http://localhost:15433> and run `select 1;` in Studio's SQL Editor to check its database connection.
 
 Docker Desktop should show three running ProjectMS containers: `supabase_db_ProjectMS`, `supabase_studio_ProjectMS`, and `supabase_pg_meta_ProjectMS`. Studio uses Postgres Meta for database access. Studio pages for services such as Auth, Storage, and Logs require their corresponding containers. [Supabase CLI startup flags](https://supabase.com/docs/reference/cli/supabase-start) · [Supabase CLI v3.4.0 Studio configuration](https://github.com/supabase/cli/blob/v3.4.0/apps/cli/src/commands/start/services/studio.service.ts)
 
@@ -260,8 +260,8 @@ Mission Control and Logistics require PostgreSQL for JDBC connections and Flyway
 
 | Container | Needed for ProjectMS? | Utility for the project |
 | --- | --- | --- |
-| PostgreSQL (`supabase_db_ProjectMS`) | **Required** | Hosts the `mission_control` and `logistics` schemas. Both services connect on `localhost:54322`. |
-| Supabase Studio (`studio`) | Optional for developers | Browser interface at `http://localhost:54323` for inspecting tables and running SQL. |
+| PostgreSQL (`supabase_db_ProjectMS`) | **Required** | Hosts the `mission_control` and `logistics` schemas. Both services connect on `localhost:15432`. |
+| Supabase Studio (`studio`) | Optional for developers | Browser interface at `http://localhost:15433` for inspecting tables and running SQL. |
 | Postgres Meta (`postgres-meta`) | Required for Studio database work | Gives Studio access to database metadata and supports its SQL tools. |
 | Kong (`kong`) | Unused by the simulator | Routes requests to the Supabase APIs. The Java services expose their own HTTP endpoints. |
 | PostgREST (`postgrest`) | Unused by the simulator | Exposes database tables and functions over REST. The Java services query PostgreSQL through JDBC. |
@@ -301,7 +301,7 @@ In `services/mission-control/environment/.env.example`, use the following values
 
 ```dotenv
 SERVER_PORT=8081
-DB_URL=jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control
+DB_URL=jdbc:postgresql://localhost:15432/postgres?currentSchema=mission_control
 DB_USERNAME=postgres
 DB_PASSWORD=postgres
 LOGISTICS_BASE_URL=http://localhost:8082
@@ -311,7 +311,7 @@ In `services/logistics/environment/.env.example`, use the following values.
 
 ```dotenv
 SERVER_PORT=8082
-DB_URL=jdbc:postgresql://localhost:54322/postgres?currentSchema=logistics
+DB_URL=jdbc:postgresql://localhost:15432/postgres?currentSchema=logistics
 DB_USERNAME=postgres
 DB_PASSWORD=postgres
 ```
@@ -432,7 +432,7 @@ projectms:
 
 spring:
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control}
+    url: ${DB_URL:jdbc:postgresql://localhost:15432/postgres?currentSchema=mission_control}
     username: ${DB_USERNAME:postgres}
     password: ${DB_PASSWORD:postgres}
   flyway:
@@ -718,17 +718,17 @@ With local Supabase running, open IntelliJ's **Database** tool window and choose
 | --- | --- |
 | Name | `ProjectMS Local` |
 | Host | `localhost` |
-| Port | `54322` |
+| Port | `15432` |
 | Database | `postgres` |
 | User | `postgres` |
 | Password | `postgres` |
-| JDBC URL | `jdbc:postgresql://localhost:54322/postgres` |
+| JDBC URL | `jdbc:postgresql://localhost:15432/postgres` |
 
 Click **Download missing driver files** if prompted, then **Test Connection**. After applying the migration, open the data source's **Schemas** tab and select `mission_control` and `logistics` so both appear in the Database tool window. Use the IDE connection to browse the database and keep using `supabase migration up` to apply the SQL file and record it in Supabase's migration history. [IntelliJ data sources](https://www.jetbrains.com/help/idea/managing-data-sources.html)
 
 #### Verify the schemas in the IDE or Studio
 
-In Studio at <http://localhost:54323>, use the Table Editor's schema dropdown to switch from `public` to `mission_control` or `logistics`. All three are separate schemas within the `postgres` database. The SQL below works in an IntelliJ query console or in Studio's SQL Editor. [PostgreSQL schemas and search path](https://www.postgresql.org/docs/17/ddl-schemas.html)
+In Studio at <http://localhost:15433>, use the Table Editor's schema dropdown to switch from `public` to `mission_control` or `logistics`. All three are separate schemas within the `postgres` database. The SQL below works in an IntelliJ query console or in Studio's SQL Editor. [PostgreSQL schemas and search path](https://www.postgresql.org/docs/17/ddl-schemas.html)
 
 ```sql
 select current_schema();
@@ -1640,7 +1640,7 @@ Terminal 1: start Logistics:
 ```powershell
 Set-Location services\logistics
 $env:SERVER_PORT = '8082'
-$env:DB_URL = 'jdbc:postgresql://localhost:54322/postgres?currentSchema=logistics'
+$env:DB_URL = 'jdbc:postgresql://localhost:15432/postgres?currentSchema=logistics'
 $env:DB_USERNAME = 'postgres'
 $env:DB_PASSWORD = 'postgres'
 .\gradlew.bat bootRun
@@ -1649,7 +1649,7 @@ $env:DB_PASSWORD = 'postgres'
 When the log shows that Logistics Flyway migrations have completed, run the fixture from another PowerShell terminal at the repository root. Use your local database password when `psql` prompts. If you use IntelliJ or Studio instead, connect to the local database and execute the SQL from the same file.
 
 ```powershell
-psql -h localhost -p 54322 -U postgres -d postgres -v ON_ERROR_STOP=1 -f services/logistics/db/seed-logistics.sql
+psql -h localhost -p 15432 -U postgres -d postgres -v ON_ERROR_STOP=1 -f services/logistics/db/seed-logistics.sql
 ```
 
 Terminal 2: start Mission Control in another PowerShell window:
@@ -1657,7 +1657,7 @@ Terminal 2: start Mission Control in another PowerShell window:
 ```powershell
 Set-Location services\mission-control
 $env:SERVER_PORT = '8081'
-$env:DB_URL = 'jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control'
+$env:DB_URL = 'jdbc:postgresql://localhost:15432/postgres?currentSchema=mission_control'
 $env:DB_USERNAME = 'postgres'
 $env:DB_PASSWORD = 'postgres'
 $env:LOGISTICS_BASE_URL = 'http://localhost:8082'
@@ -1993,7 +1993,7 @@ docker build -t projectms/logistics:dev .
 Pop-Location
 ```
 
-4. Add a root `compose.yaml` for Mission Control, Logistics, Kafka, and History if needed. Application services should use `build.context: ./services/<service-name>`, Kafka should use the official image selected in M5, and database variables should point to `host.docker.internal:54322` while Supabase CLI remains a separate stack.
+4. Add a root `compose.yaml` for Mission Control, Logistics, Kafka, and History if needed. Application services should use `build.context: ./services/<service-name>`, Kafka should use the official image selected in M5, and database variables should point to `host.docker.internal:15432` while Supabase CLI remains a separate stack.
 5. Configure Kafka listeners for host-to-container and container-to-container traffic; `localhost:9092` inside a container points to that container, not the host.
 6. Start with `docker compose up --build` and stop with `docker compose down`. Preserve data volumes unless the exercise explicitly calls for a reset.
 7. Generate increasing load, measure latency/errors, control reservation concurrency, and observe queues. Set connection/thread limits to avoid saturating the database.

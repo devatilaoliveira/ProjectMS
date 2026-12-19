@@ -9,7 +9,7 @@ spring:
   application:
     name: mission-control
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:54322/postgres?currentSchema=mission_control}
+    url: ${DB_URL:jdbc:postgresql://localhost:15432/postgres?currentSchema=mission_control}
     username: ${DB_USERNAME:postgres}
     password: ${DB_PASSWORD:postgres}
   flyway:
