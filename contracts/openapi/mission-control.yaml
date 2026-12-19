@@ -20,6 +20,7 @@ paths:
           schema:
             type: string
             minLength: 1
+            maxLength: 255
       requestBody:
         required: true
         content:
@@ -31,6 +32,7 @@ paths:
                 missionName:
                   type: string
                   minLength: 1
+                  maxLength: 150
                 fuelUnits:
                   type: integer
                   minimum: 1
@@ -97,11 +99,13 @@ components:
           format: uuid
         missionName:
           type: string
+          maxLength: 150
         fuelUnits:
           type: integer
           minimum: 1
         status:
           type: string
+          maxLength: 32
           enum: [PENDING, PENDING_RECONCILIATION, RESOURCES_RESERVED, REJECTED]
         reservationResult:
           $ref: '#/components/schemas/ReservationResult'
@@ -112,6 +116,7 @@ components:
       properties:
         status:
           type: string
+          maxLength: 32
           enum: [RESERVED, REJECTED]
         reservationId:
           description: Present for a successful reservation.
@@ -120,3 +125,4 @@ components:
         rejectionReason:
           description: Present for a business rejection, such as insufficient fuel.
           type: string
+          maxLength: 500

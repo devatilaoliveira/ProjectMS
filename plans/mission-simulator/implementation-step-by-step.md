@@ -453,6 +453,16 @@ For Logistics, change the port to `8082` and the schema to `logistics`. Each bui
 
 At the repository root, create `contracts/openapi/` beside `services/` and `supabase/`, then save the two files below. Each file describes an HTTP API that its service will implement in M1. [OpenAPI 3.1 specification](https://spec.openapis.org/oas/v3.1.0.html)
 
+Use the following character limits for the MVP. Keep the limits aligned across the OpenAPI schemas, Java request validation, and PostgreSQL migration files. An over-length request should return `400 Bad Request` before attempting a database write. [PostgreSQL character types](https://www.postgresql.org/docs/17/datatype-character.html)
+
+| Field | Maximum length | PostgreSQL type |
+| --- | ---: | --- |
+| SKU / fuel SKU | 64 | `varchar(64)` |
+| Idempotency key | 255 | `varchar(255)` |
+| Mission name | 150 | `varchar(150)` |
+| Persisted status | 32 | `varchar(32)` with allowed-state constraint |
+| Rejection reason | 500 | `varchar(500)` |
+
 #### `contracts/openapi/mission-control.yaml`
 
 ```yaml
@@ -478,6 +488,7 @@ paths:
           schema:
             type: string
             minLength: 1
+            maxLength: 255
       requestBody:
         required: true
         content:
@@ -489,6 +500,7 @@ paths:
                 missionName:
                   type: string
                   minLength: 1
+                  maxLength: 150
                 fuelUnits:
                   type: integer
                   minimum: 1
@@ -555,11 +567,13 @@ components:
           format: uuid
         missionName:
           type: string
+          maxLength: 150
         fuelUnits:
           type: integer
           minimum: 1
         status:
           type: string
+          maxLength: 32
           enum: [PENDING, PENDING_RECONCILIATION, RESOURCES_RESERVED, REJECTED]
         reservationResult:
           $ref: '#/components/schemas/ReservationResult'
@@ -570,6 +584,7 @@ components:
       properties:
         status:
           type: string
+          maxLength: 32
           enum: [RESERVED, REJECTED]
         reservationId:
           description: Present for a successful reservation.
@@ -578,6 +593,7 @@ components:
         rejectionReason:
           description: Present for a business rejection, such as insufficient fuel.
           type: string
+          maxLength: 500
 ```
 
 #### `contracts/openapi/logistics.yaml`
@@ -620,6 +636,7 @@ paths:
                 fuelSku:
                   type: string
                   minLength: 1
+                  maxLength: 64
                 quantity:
                   type: integer
                   minimum: 1
@@ -649,6 +666,7 @@ components:
           format: uuid
         status:
           type: string
+          maxLength: 32
           enum: [RESERVED, REJECTED]
         reservationId:
           description: Present for a successful reservation.
@@ -657,6 +675,7 @@ components:
         rejectionReason:
           description: Present for a business rejection, such as insufficient fuel.
           type: string
+          maxLength: 500
 ```
 
 #### Load the contracts in Swagger UI
@@ -732,16 +751,16 @@ Put this SQL in `services/logistics/src/main/resources/db/migration/V1__create_i
 
 ```sql
 create table logistics.inventory_items (
-    sku text primary key,
+    sku varchar(64) primary key,
     available_quantity integer not null check (available_quantity >= 0)
 );
 
 create table logistics.reservation_attempts (
     attempt_id uuid primary key,
     mission_id uuid not null,
-    fuel_sku text not null,
+    fuel_sku varchar(64) not null,
     quantity integer not null check (quantity > 0),
-    rejection_reason text
+    rejection_reason varchar(500)
 );
 
 create table logistics.reservations (
@@ -918,17 +937,32 @@ A conditional update that changes zero rows means the requested SKU is absent or
 
 #### 5. Expose the endpoint
 
+In `domain/dto/ReservationRequest.java`, create the request DTO. A fuel SKU must contain a value and fit into the 64-character database columns.
+
+```java
+package dev.projectms.logistics.domain.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+import java.util.UUID;
+
+public record ReservationRequest(
+        @NotNull UUID missionId,
+        @NotBlank @Size(max = 64) String fuelSku,
+        @NotNull @Positive Integer quantity) {}
+```
+
 In `api/ReservationController.java`, bind and validate the path and body. A boxed `Integer` lets validation distinguish a missing quantity from an explicit zero. A valid business outcome returns `200 OK`, and the handler maps an incompatible replay to `409 Conflict`. [Spring MVC request body validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/requestbody.html)
 
 ```java
 package dev.projectms.logistics.api;
 
 import dev.projectms.logistics.domain.ReservationService;
+import dev.projectms.logistics.domain.dto.ReservationRequest;
 import dev.projectms.logistics.domain.dto.ReservationResult;
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Positive;
-import jakarta.validation.constraints.Size;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -960,11 +994,6 @@ public class ReservationController {
     @ExceptionHandler(ReservationService.AttemptConflictException.class)
     @ResponseStatus(HttpStatus.CONFLICT)
     public void attemptConflict() {}
-
-    public record ReservationRequest(
-            @NotNull UUID missionId,
-            @NotNull @Size(min = 1) String fuelSku,
-            @NotNull @Positive Integer quantity) {}
 }
 ```
 
@@ -995,22 +1024,600 @@ Use the following cases for the manual check and for JUnit integration tests aga
 | Send two simultaneous requests with the same new ID and a quantity of 10 | Both return the same reservation ID. Balance decreases by 10 once. |
 | Send two different attempt IDs for 10 units each against a balance of 10 | One reserves and one rejects. The final balance is zero. |
 | Omit `quantity` or send zero | `400 Bad Request`. No attempt or reservation is saved. |
+| Send a SKU with 65 characters | `400 Bad Request`. No attempt or reservation is saved. |
 
 ### 4.3 Implement Mission Control
 
-File order:
+Mission Control exposes `POST /missions` and `GET /missions/{missionId}`. A mission has a stable preparation attempt ID, which is also the attempt ID sent to Logistics. Replaying a POST with the same idempotency key and payload resumes that attempt if it is pending or returns its saved terminal result. A different payload with the same key returns `409 Conflict`. [Mission Control OpenAPI contract](../../contracts/openapi/mission-control.yaml)
 
-1. `V1__create_missions_and_preparation_attempts.sql` — mission, unique idempotency key, canonical request hash/fields, and stable attempt.
-2. `domain/Mission.java`, explicit states, and an application service that coordinates preparation.
-3. `persistence/MissionRepository.java` — persist the mission and attempt before the HTTP call.
-4. `client/LogisticsClient.java` — REST call to the private Logistics API.
-5. `api/MissionController.java` — create and look up missions.
-6. Tests for concurrent API idempotency, business results, and pending state.
-7. In each service, log `missionId` and `preparationAttemptId` as structured fields when available.
+#### 1. Create the tables
 
-Before creating a mission/attempt, Mission Control acquires the `Idempotency-Key` through a unique constraint. Under concurrency, the losing request reloads the mission and compares the request; the same key with a different payload returns `409`. Do not generate two attempt IDs for the same key. Do not keep a Mission Control transaction open during a network call: first persist the mission and attempt as `PENDING` and commit, call Logistics, then persist the response in another transaction. Each transaction stays within one service, making the possibility of failure between commits explicit.
+Create `services/mission-control/src/main/resources/db/migration/V1__create_missions_and_preparation_attempts.sql` with the following content.
 
-Configure Mission Control's `RestClient` with explicit connection and read timeouts. If a timeout occurs, the result is unknown: Logistics may have committed the reservation and lost the response. Persist `PENDING_RECONCILIATION`, return `202 Accepted` with a `Location` for lookup, and never create a new attempt identity in this path.
+```sql
+create table mission_control.missions (
+    mission_id uuid primary key default gen_random_uuid(),
+    idempotency_key varchar(255) not null unique,
+    mission_name varchar(150) not null,
+    fuel_units integer not null check (fuel_units > 0),
+    check (length(btrim(idempotency_key)) > 0),
+    check (length(btrim(mission_name)) > 0)
+);
+
+create table mission_control.preparation_attempts (
+    preparation_attempt_id uuid primary key default gen_random_uuid(),
+    mission_id uuid not null unique
+        references mission_control.missions (mission_id) on delete cascade,
+    status varchar(32) not null default 'PENDING',
+    reservation_id uuid,
+    rejection_reason varchar(500),
+    check (
+        (status in ('PENDING', 'PENDING_RECONCILIATION')
+            and reservation_id is null and rejection_reason is null)
+        or (status = 'RESOURCES_RESERVED'
+            and reservation_id is not null and rejection_reason is null)
+        or (status = 'REJECTED'
+            and reservation_id is null and rejection_reason is not null)
+    )
+);
+```
+
+The unique idempotency key determines which request creates a mission. The mission stores the original name and fuel quantity so that a replay can compare both values directly. Each mission has at most one preparation attempt in M1. PostgreSQL generates both IDs when the corresponding rows are inserted. The reservation ID refers to a Logistics result received over HTTP. The preparation attempt stores the state and outcome.
+
+Flyway applies this file when Mission Control starts. If an earlier version of `V1` has already been applied to your disposable local database, follow the reset procedure in [section 4.4](#rebuild-the-local-database-from-scratch).
+
+#### 2. Create the Java packages and DTOs
+
+Create the following Java packages under `services/mission-control/src/main/java/dev/projectms/missioncontrol/`. Create their package annotation files so that JSpecify and NullAway apply to each package.
+
+| File | Content |
+| --- | --- |
+| `api/package-info.java` | `@org.jspecify.annotations.NullMarked` followed by `package dev.projectms.missioncontrol.api;` on a new line |
+| `client/package-info.java` | `@org.jspecify.annotations.NullMarked` followed by `package dev.projectms.missioncontrol.client;` on a new line |
+| `domain/package-info.java` | `@org.jspecify.annotations.NullMarked` followed by `package dev.projectms.missioncontrol.domain;` on a new line |
+| `domain/dto/package-info.java` | `@org.jspecify.annotations.NullMarked` followed by `package dev.projectms.missioncontrol.domain.dto;` on a new line |
+| `persistence/package-info.java` | `@org.jspecify.annotations.NullMarked` followed by `package dev.projectms.missioncontrol.persistence;` on a new line |
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/dto/MissionRequest.java`. The boxed quantity lets request validation detect an omitted value. `@NotBlank` rejects missing or whitespace-only mission names, and the 150-character limit matches the database column.
+
+```java
+package dev.projectms.missioncontrol.domain.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+
+public record MissionRequest(
+        @NotBlank @Size(max = 150) String missionName,
+        @NotNull @Positive Integer fuelUnits) {}
+```
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/dto/ReservationResult.java`. This is Mission Control's representation of the terminal Logistics result, matching the Mission Control API contract.
+
+```java
+package dev.projectms.missioncontrol.domain.dto;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record ReservationResult(
+        Status status,
+        @Nullable UUID reservationId,
+        @Nullable String rejectionReason) {
+
+    public enum Status { RESERVED, REJECTED }
+}
+```
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/Mission.java` with the explicit preparation states and the response fields.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record Mission(
+        UUID missionId,
+        UUID preparationAttemptId,
+        String missionName,
+        int fuelUnits,
+        Status status,
+        @Nullable ReservationResult reservationResult) {
+
+    public enum Status {
+        PENDING, PENDING_RECONCILIATION, RESOURCES_RESERVED, REJECTED
+    }
+
+    public boolean pending() {
+        return status == Status.PENDING || status == Status.PENDING_RECONCILIATION;
+    }
+}
+```
+
+#### 3. Implement persistence
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/persistence/MissionRepository.java`. Each mutation runs in its own short database transaction. Concurrent requests compete on the unique idempotency key. Only the winning insert creates an attempt. PostgreSQL makes the competing insert wait for the winner, and the next SQL statement can read the committed mission and attempt under Read Committed isolation.
+
+The two outcome updates only affect pending attempts. If two HTTP responses arrive concurrently, a late timeout cannot overwrite a terminal result already saved by another request.
+
+```java
+package dev.projectms.missioncontrol.persistence;
+
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Repository
+public class MissionRepository {
+    private static final String SELECT_MISSION = """
+            select m.mission_id, m.mission_name, m.fuel_units,
+                   a.preparation_attempt_id, a.status,
+                   a.reservation_id, a.rejection_reason
+            from mission_control.missions m
+            join mission_control.preparation_attempts a on a.mission_id = m.mission_id
+            """;
+
+    private final JdbcTemplate jdbc;
+
+    public MissionRepository(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Mission createOrLoad(String key, String missionName, int fuelUnits) {
+        var inserted = jdbc.query("""
+                insert into mission_control.missions (idempotency_key, mission_name, fuel_units)
+                values (?, ?, ?)
+                on conflict (idempotency_key) do nothing
+                returning mission_id
+                """, (row, rowNumber) ->
+                Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+                key, missionName, fuelUnits);
+
+        if (!inserted.isEmpty()) {
+            jdbc.update("""
+                    insert into mission_control.preparation_attempts (mission_id)
+                    values (?)
+                    """, inserted.getFirst());
+        }
+
+        return findMission(SELECT_MISSION + " where m.idempotency_key = ?", key)
+                .orElseThrow();
+    }
+
+    public Optional<Mission> findById(UUID missionId) {
+        return findMission(SELECT_MISSION + " where m.mission_id = ?", missionId);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Mission recordResult(UUID missionId, ReservationResult result) {
+        Mission.Status status = result.status() == ReservationResult.Status.RESERVED
+                ? Mission.Status.RESOURCES_RESERVED : Mission.Status.REJECTED;
+
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set status = ?, reservation_id = ?, rejection_reason = ?
+                where mission_id = ?
+                  and status in ('PENDING', 'PENDING_RECONCILIATION')
+                """, status.name(), result.reservationId(), result.rejectionReason(), missionId);
+
+        return findById(missionId).orElseThrow();
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Mission markPendingReconciliation(UUID missionId) {
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set status = 'PENDING_RECONCILIATION'
+                where mission_id = ? and status = 'PENDING'
+                """, missionId);
+
+        return findById(missionId).orElseThrow();
+    }
+
+    private Optional<Mission> findMission(String sql, Object parameter) {
+        return jdbc.query(sql, (row, rowNumber) -> {
+            Mission.Status status = Mission.Status.valueOf(Objects.requireNonNull(row.getString("status")));
+
+            @Nullable ReservationResult result = switch (status) {
+                case PENDING, PENDING_RECONCILIATION -> null;
+                case RESOURCES_RESERVED -> new ReservationResult(
+                        ReservationResult.Status.RESERVED,
+                        Objects.requireNonNull(row.getObject("reservation_id", UUID.class)),
+                        null);
+                case REJECTED -> new ReservationResult(
+                        ReservationResult.Status.REJECTED, null,
+                        Objects.requireNonNull(row.getString("rejection_reason")));
+            };
+
+            return new Mission(
+                    Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+                    Objects.requireNonNull(row.getObject("preparation_attempt_id", UUID.class)),
+                    Objects.requireNonNull(row.getString("mission_name")),
+                    row.getInt("fuel_units"),
+                    status,
+                    result);
+        }, parameter).stream().findFirst();
+    }
+}
+```
+
+#### 4. Call Logistics over HTTP
+
+In `services/mission-control/src/main/resources/application.yaml`, keep the existing Logistics base URL and add connection and read timeouts under `projectms.logistics`.
+
+```yaml
+projectms:
+  logistics:
+    base-url: ${LOGISTICS_BASE_URL:http://localhost:8082}
+    connect-timeout-ms: 1000
+    read-timeout-ms: 3000
+```
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/client/LogisticsClient.java`. The request uses the stable preparation attempt ID in the path. For M1, every mission reserves the SKU `FUEL-UNIT`. An HTTP failure, missing or malformed outcome leaves the reservation outcome unknown. The caller can replay the same operation later.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.util.Optional;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+
+@Component
+public class LogisticsClient {
+    private static final Logger log = LoggerFactory.getLogger(LogisticsClient.class);
+    private final RestClient restClient;
+
+    public LogisticsClient(
+            RestClient.Builder builder,
+            @Value("${projectms.logistics.base-url}") String baseUrl,
+            @Value("${projectms.logistics.connect-timeout-ms}") int connectTimeout,
+            @Value("${projectms.logistics.read-timeout-ms}") int readTimeout) {
+        var factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(connectTimeout);
+        factory.setReadTimeout(readTimeout);
+        this.restClient = builder.baseUrl(baseUrl).requestFactory(factory).build();
+    }
+
+    public Optional<ReservationResult> reserve(Mission mission) {
+        try {
+            var reply = restClient.put()
+                    .uri("/internal/reservation-attempts/{attemptId}", mission.preparationAttemptId())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(new ReservationRequest(mission.missionId(), "FUEL-UNIT", mission.fuelUnits()))
+                    .retrieve()
+                    .body(ReservationReply.class);
+
+            if (reply == null || !mission.preparationAttemptId().equals(reply.attemptId())) {
+                return Optional.empty();
+            }
+            if (reply.status() == ReservationResult.Status.RESERVED
+                    && reply.reservationId() != null && reply.rejectionReason() == null) {
+                return Optional.of(new ReservationResult(
+                        ReservationResult.Status.RESERVED, reply.reservationId(), null));
+            }
+            if (reply.status() == ReservationResult.Status.REJECTED
+                    && reply.reservationId() == null && reply.rejectionReason() != null) {
+                return Optional.of(new ReservationResult(
+                        ReservationResult.Status.REJECTED, null, reply.rejectionReason()));
+            }
+            return Optional.empty();
+        } catch (RestClientException ex) {
+            log.atWarn()
+                    .addKeyValue("missionId", mission.missionId())
+                    .addKeyValue("preparationAttemptId", mission.preparationAttemptId())
+                    .setCause(ex)
+                    .log("Could not confirm Logistics reservation");
+            return Optional.empty();
+        }
+    }
+
+    private record ReservationRequest(UUID missionId, String fuelSku, int quantity) {}
+
+    private record ReservationReply(
+            @Nullable UUID attemptId,
+            ReservationResult.@Nullable Status status,
+            @Nullable UUID reservationId,
+            @Nullable String rejectionReason) {}
+}
+```
+
+The client can receive a success, a business rejection, or an unknown outcome. A timeout can occur after Logistics has committed, so an unknown outcome must be saved as pending reconciliation. The original Logistics attempt ID remains the same on every replay.
+
+#### 5. Coordinate preparation
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/MissionService.java`. The service performs three separate steps. It commits the mission and preparation attempt through the repository, calls Logistics outside a database transaction, and then records the result in another transaction. A replay of a completed mission returns the stored result immediately.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import dev.projectms.missioncontrol.client.LogisticsClient;
+import dev.projectms.missioncontrol.persistence.MissionRepository;
+import java.util.Optional;
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+@Service
+public class MissionService {
+    private static final Logger log = LoggerFactory.getLogger(MissionService.class);
+    private final MissionRepository missions;
+    private final LogisticsClient logistics;
+
+    public MissionService(MissionRepository missions, LogisticsClient logistics) {
+        this.missions = missions;
+        this.logistics = logistics;
+    }
+
+    public Mission createOrResume(String key, String missionName, int fuelUnits) {
+        Mission mission = missions.createOrLoad(key, missionName, fuelUnits);
+
+        if (!mission.missionName().equals(missionName) || mission.fuelUnits() != fuelUnits) {
+            throw new IdempotencyConflictException();
+        }
+        if (!mission.pending()) {
+            return mission;
+        }
+
+        log.atInfo()
+                .addKeyValue("missionId", mission.missionId())
+                .addKeyValue("preparationAttemptId", mission.preparationAttemptId())
+                .log("Preparing mission");
+
+        var result = logistics.reserve(mission);
+        if (result.isPresent()) {
+            return missions.recordResult(mission.missionId(), result.get());
+        }
+        return missions.markPendingReconciliation(mission.missionId());
+    }
+
+    public Optional<Mission> findById(UUID missionId) {
+        return missions.findById(missionId);
+    }
+
+    public static final class IdempotencyConflictException extends RuntimeException {}
+}
+```
+
+The service has no `@Transactional` annotation. Its repository methods are invoked through Spring's transaction proxy, so each transaction finishes before the next operation begins. If Mission Control crashes between the first commit and the HTTP response, the pending mission can be recovered by repeating the original POST. Concurrent replays may both call Logistics using the same attempt ID, and Logistics processes that reservation once.
+
+Add the same structured IDs to Logistics logging in `services/logistics/src/main/java/dev/projectms/logistics/domain/ReservationService.java`. Import `org.slf4j.Logger` and `org.slf4j.LoggerFactory`, add this field inside the class, and place the logging statement at the beginning of the existing `reserve` method.
+
+```java
+private static final Logger log = LoggerFactory.getLogger(ReservationService.class);
+```
+
+```java
+log.atInfo()
+        .addKeyValue("missionId", missionId)
+        .addKeyValue("preparationAttemptId", attemptId)
+        .log("Processing fuel reservation");
+```
+
+#### 6. Expose the endpoints
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/api/MissionController.java`. The POST uses the required idempotency header and validated request. Both terminal outcomes return `201 Created` as specified in the contract. Pending outcomes return `202 Accepted` and a relative `Location` URI. GET returns the stored mission state, including pending states.
+
+```java
+package dev.projectms.missioncontrol.api;
+
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.MissionService;
+import dev.projectms.missioncontrol.domain.dto.MissionRequest;
+import jakarta.validation.Valid;
+import java.net.URI;
+import java.util.UUID;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+@RestController
+public class MissionController {
+    private final MissionService missions;
+
+    public MissionController(MissionService missions) {
+        this.missions = missions;
+    }
+
+    @PostMapping("/missions")
+    public ResponseEntity<Mission> create(
+            @RequestHeader("Idempotency-Key") String key,
+            @Valid @RequestBody MissionRequest request) {
+        if (key.isBlank() || key.length() > 255) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Idempotency-Key must be non-blank and at most 255 characters");
+        }
+
+        Mission mission = missions.createOrResume(key, request.missionName(), request.fuelUnits());
+        URI location = URI.create("/missions/" + mission.missionId());
+
+        if (mission.pending()) {
+            return ResponseEntity.accepted().location(location).body(mission);
+        }
+        return ResponseEntity.created(location).body(mission);
+    }
+
+    @GetMapping("/missions/{missionId}")
+    public Mission get(@PathVariable("missionId") UUID missionId) {
+        return missions.findById(missionId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+    }
+
+    @ExceptionHandler(MissionService.IdempotencyConflictException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public void idempotencyConflict() {}
+}
+```
+
+#### 7. Add integration tests for Mission Control
+
+Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionServiceTests.java`. This test uses the real local PostgreSQL database and replaces Logistics with a mock so you can test Mission Control's persistence and retry logic independently. Run it with the local database available and the configuration from [section 4.4](#44-run-both-services). Each test uses its own key and removes only its own mission afterward.
+
+```java
+package dev.projectms.missioncontrol;
+
+import dev.projectms.missioncontrol.client.LogisticsClient;
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.MissionService;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
+
+@SpringBootTest
+class MissionServiceTests {
+    @Autowired MissionService missions;
+    @Autowired JdbcTemplate jdbc;
+    @MockitoBean LogisticsClient logistics;
+
+    private final String key = "test-" + UUID.randomUUID();
+
+    @AfterEach
+    void cleanUp() {
+        jdbc.update("delete from mission_control.missions where idempotency_key = ?", key);
+    }
+
+    @Test
+    void concurrentRequestsShareOneMissionAndAttempt() throws Exception {
+        var result = new ReservationResult(ReservationResult.Status.RESERVED, UUID.randomUUID(), null);
+        when(logistics.reserve(any(Mission.class))).thenReturn(Optional.of(result));
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var start = new CountDownLatch(1);
+            var first = executor.submit(() -> {
+                start.await();
+                return missions.createOrResume(key, "Lunar Survey", 10);
+            });
+            var second = executor.submit(() -> {
+                start.await();
+                return missions.createOrResume(key, "Lunar Survey", 10);
+            });
+
+            start.countDown();
+            Mission a = first.get(10, TimeUnit.SECONDS);
+            Mission b = second.get(10, TimeUnit.SECONDS);
+
+            assertEquals(a, b);
+            assertEquals(Mission.Status.RESOURCES_RESERVED, a.status());
+            assertEquals(1, jdbc.queryForObject("""
+                    select count(*) from mission_control.missions m
+                    join mission_control.preparation_attempts a on a.mission_id = m.mission_id
+                    where m.idempotency_key = ?
+                    """, Integer.class, key));
+        }
+    }
+
+    @Test
+    void sameKeyWithDifferentPayloadConflicts() {
+        var result = new ReservationResult(ReservationResult.Status.REJECTED, null, "Insufficient inventory");
+        when(logistics.reserve(any(Mission.class))).thenReturn(Optional.of(result));
+
+        Mission saved = missions.createOrResume(key, "Lunar Survey", 10);
+        assertEquals(Mission.Status.REJECTED, saved.status());
+        assertEquals(saved, missions.createOrResume(key, "Lunar Survey", 10));
+        assertThrows(MissionService.IdempotencyConflictException.class,
+                () -> missions.createOrResume(key, "Lunar Survey", 20));
+    }
+
+    @Test
+    void pendingMissionCanResumeTheSameAttempt() {
+        var result = new ReservationResult(ReservationResult.Status.RESERVED, UUID.randomUUID(), null);
+        when(logistics.reserve(any(Mission.class)))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(result));
+
+        Mission pending = missions.createOrResume(key, "Lunar Survey", 10);
+        assertEquals(Mission.Status.PENDING_RECONCILIATION, pending.status());
+        assertEquals(pending, missions.findById(pending.missionId()).orElseThrow());
+
+        Mission resumed = missions.createOrResume(key, "Lunar Survey", 10);
+        assertEquals(pending.missionId(), resumed.missionId());
+        assertEquals(pending.preparationAttemptId(), resumed.preparationAttemptId());
+        assertEquals(Mission.Status.RESOURCES_RESERVED, resumed.status());
+        assertEquals(result, resumed.reservationResult());
+    }
+}
+```
+
+Then run the tests from `services/mission-control/`.
+
+```powershell
+.\gradlew.bat test
+```
+
+#### 8. Verify the complete workflow in Swagger
+
+Follow [section 4.4](#44-run-both-services) to start the two services and seed inventory. Open <http://localhost:8081/swagger-ui.html>, and use `POST /missions` with a fresh `Idempotency-Key` (for example `[guid]::NewGuid().ToString()` in PowerShell) and this request.
+
+```json
+{
+  "missionName": "Lunar Survey 01",
+  "fuelUnits": 10
+}
+```
+
+Copy the returned `missionId` into `GET /missions/{missionId}`. Repeat with the cases below. Use distinct keys when creating new missions and check inventory before each test.
+
+| Case | Expected result |
+| --- | --- |
+| Create a mission with sufficient inventory | `201 RESOURCES_RESERVED`, with mission and preparation attempt IDs and a reservation result. The inventory decreases by the requested amount. |
+| Repeat the same key and payload | Same mission, preparation attempt and reservation IDs. Inventory does not decrease again. |
+| Repeat the key with a different name or fuel quantity | `409 Conflict`. No second mission, attempt or reservation is created. |
+| Request more fuel than available with a new key | `201 REJECTED` with a rejection reason. Inventory stays unchanged. |
+| Send two concurrent POSTs with the same new key and payload | One mission, one preparation attempt, at most one reservation. Both responses refer to the same IDs. |
+| Stop Logistics, then POST with a new key | `202 PENDING_RECONCILIATION` with a `Location` header. GET returns the pending mission. |
+| Restart Logistics and repeat that key and payload | The original mission and attempt resume, ending in `201 RESOURCES_RESERVED` or `201 REJECTED`. |
+| Omit the key or quantity, use a blank name, or send zero fuel units | `400 Bad Request`. No mission is created. |
+| Send a key with 256 characters or a name with 151 characters | `400 Bad Request`. No mission is created. |
+| GET a valid UUID that does not exist | `404 Not Found`. |
+
+For a timeout after Logistics has already committed, use the fault scenario in [section 4.6](#46-call-the-workflow-from-powershell-alternative). In IntelliJ or Supabase Studio, inspect `mission_control.missions`, `mission_control.preparation_attempts`, `logistics.reservation_attempts`, `logistics.reservations`, and `logistics.inventory_items` to verify the persisted IDs, outcomes and remaining stock.
 
 ### 4.4 Run Both Services
 

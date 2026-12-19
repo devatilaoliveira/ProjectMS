@@ -35,6 +35,7 @@ paths:
                 fuelSku:
                   type: string
                   minLength: 1
+                  maxLength: 64
                 quantity:
                   type: integer
                   minimum: 1
@@ -64,6 +65,7 @@ components:
           format: uuid
         status:
           type: string
+          maxLength: 32
           enum: [RESERVED, REJECTED]
         reservationId:
           description: Present for a successful reservation.
@@ -72,3 +74,4 @@ components:
         rejectionReason:
           description: Present for a business rejection, such as insufficient fuel.
           type: string
+          maxLength: 500
