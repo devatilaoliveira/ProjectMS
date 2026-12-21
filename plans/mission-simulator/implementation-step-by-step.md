@@ -1423,6 +1423,8 @@ log.atInfo()
 
 Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/api/MissionController.java`. The POST uses the required idempotency header and validated request. Both terminal outcomes return `201 Created` as specified in the contract. Pending outcomes return `202 Accepted` and a relative `Location` URI. GET returns the stored mission state, including pending states.
 
+Spring MVC returns `400 Bad Request` before executing the method body when the header is missing, blank, or longer than 255 characters. The constraints on the header parameter trigger built-in method validation, which also validates the request body through `@Valid`. [Spring MVC method validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html)
+
 ```java
 package dev.projectms.missioncontrol.api;
 
@@ -1430,6 +1432,8 @@ import dev.projectms.missioncontrol.domain.Mission;
 import dev.projectms.missioncontrol.domain.MissionService;
 import dev.projectms.missioncontrol.domain.dto.MissionRequest;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import java.net.URI;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -1454,13 +1458,10 @@ public class MissionController {
 
     @PostMapping("/missions")
     public ResponseEntity<Mission> create(
-            @RequestHeader("Idempotency-Key") String key,
+            @RequestHeader("Idempotency-Key")
+            @NotBlank
+            @Size(max = 255) String key,
             @Valid @RequestBody MissionRequest request) {
-        if (key.isBlank() || key.length() > 255) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                    "Idempotency-Key must be non-blank and at most 255 characters");
-        }
-
         Mission mission = missions.createOrResume(key, request.missionName(), request.fuelUnits());
         URI location = URI.create("/missions/" + mission.missionId());
 
@@ -1613,7 +1614,7 @@ Copy the returned `missionId` into `GET /missions/{missionId}`. Repeat with the 
 | Send two concurrent POSTs with the same new key and payload | One mission, one preparation attempt, at most one reservation. Both responses refer to the same IDs. |
 | Stop Logistics, then POST with a new key | `202 PENDING_RECONCILIATION` with a `Location` header. GET returns the pending mission. |
 | Restart Logistics and repeat that key and payload | The original mission and attempt resume, ending in `201 RESOURCES_RESERVED` or `201 REJECTED`. |
-| Omit the key or quantity, use a blank name, or send zero fuel units | `400 Bad Request`. No mission is created. |
+| Omit the key or quantity, use a blank key or name, or send zero fuel units | `400 Bad Request`. No mission is created. |
 | Send a key with 256 characters or a name with 151 characters | `400 Bad Request`. No mission is created. |
 | GET a valid UUID that does not exist | `404 Not Found`. |
 
