@@ -2,6 +2,8 @@ package dev.projectms.logistics.domain;
 
 import dev.projectms.logistics.domain.dto.ReservationResult;
 import dev.projectms.logistics.persistence.InventoryRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,8 +18,16 @@ public class ReservationService {
     this.inventory = inventory;
   }
 
+  private static final Logger log = LoggerFactory.getLogger(ReservationService.class);
+
   @Transactional(isolation = Isolation.READ_COMMITTED)
   public ReservationResult reserve(UUID attemptId, UUID missionId, String fuelSku, int quantity) {
+
+    log.atInfo()
+      .addKeyValue("missionId", missionId)
+      .addKeyValue("preparationAttemptId", attemptId)
+      .log("Processing fuel reservation");
+
     if (!inventory.claimAttempt(attemptId, missionId, fuelSku, quantity)) {
       var saved = inventory.getAttempt(attemptId);
       if (!saved.missionId().equals(missionId)
