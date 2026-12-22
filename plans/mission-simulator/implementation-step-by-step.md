@@ -1485,7 +1485,7 @@ public class MissionController {
 
 #### 7. Add integration tests for Mission Control
 
-Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionServiceTests.java`. This test uses the real local PostgreSQL database and replaces Logistics with a mock so you can test Mission Control's persistence and retry logic independently. Run it with the local database available and the configuration from [section 4.4](#44-run-both-services). Each test uses its own key and removes only its own mission afterward.
+Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionServiceTests.java`. This test uses a disposable PostgreSQL 17 container and replaces Logistics with a mock so you can test Mission Control's persistence and retry logic independently. Configure `PostgresTestConfiguration` as described in [section 4.7](#47-junit-tests-and-mvp-completion). Each test uses its own key and removes only its own mission afterward.
 
 ```java
 package dev.projectms.missioncontrol;
@@ -1503,6 +1503,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
@@ -1512,6 +1513,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest
+@Import(PostgresTestConfiguration.class)
 class MissionServiceTests {
     @Autowired MissionService missions;
     @Autowired JdbcTemplate jdbc;
@@ -1628,6 +1630,8 @@ For a fresh database, apply the schema migration in [section 4.1](#41-create-the
 
 #### Rebuild the local database from scratch
 
+Skip this reset when the service schemas already have the current successful Flyway migrations. Automated tests use disposable PostgreSQL databases in section 4.7, so existing manually created missions and inventory can be preserved.
+
 Stop both Spring Boot processes before resetting. Keep local Supabase running and run the following command from the repository root. This discards the local database contents, including application data and Flyway history, and reapplies the schema migrations in `supabase/migrations/`. [Supabase CLI `db reset`](https://supabase.com/docs/reference/cli/supabase-db-reset)
 
 ```powershell
@@ -1703,9 +1707,41 @@ Invoke-RestMethod -Method Get -Uri ("http://localhost:8081/missions/{0}" -f $cre
 
 Replay the same body with the same `Idempotency-Key` and confirm that no second mission or reservation appears. Then send a different body with that key and confirm the `409` conflict.
 
-In the test `local` profile, add a fault injector that delays Logistics' response **after the commit** for longer than the client's read timeout. The first `POST` should leave Mission Control in `PENDING_RECONCILIATION`; query it with `GET`, then replay the same `POST` with the same key and confirm that Logistics returns the already-persisted reservation. Disable this injector outside the local profile. Repeat the scenario by restarting Mission Control before the replay: recovery must use the same `preparationAttemptId`.
+The [MVP verification script](../../tests/mvp/verify_workflow.py) in [section 4.7](#47-junit-tests-and-mvp-completion) provides a test-only HTTP proxy. It forwards the actual reservation to Logistics, waits for its committed response and delays delivery beyond Mission Control's read timeout. The first POST leaves the mission in `PENDING_RECONCILIATION`. The script queries the pending mission, restarts Mission Control, and replays the same POST with the original key. It checks that Logistics returns the already-persisted reservation and that inventory is deducted only once.
 
 ### 4.7 JUnit Tests and MVP Completion
+
+Run automated tests against disposable PostgreSQL 17 instances. Keep Docker Desktop running. Spring Boot Testcontainers starts a fresh database for each database-backed Spring test context and closes the container when the context shuts down. Its service connection supplies both JDBC and Flyway connection details, independently of the connection settings used for the manual Supabase database. Unit and MVC tests use mocks and do not need a database. [Spring Boot Testcontainers](https://docs.spring.io/spring-boot/reference/testing/testcontainers.html) · [Testcontainers PostgreSQL module](https://java.testcontainers.org/modules/databases/postgres/)
+
+Add these test dependencies to both service `build.gradle` files, using the existing Spring Boot dependency platform to manage their versions.
+
+```groovy
+testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+testImplementation 'org.testcontainers:testcontainers-postgresql'
+```
+
+Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/PostgresTestConfiguration.java`.
+
+```java
+package dev.projectms.missioncontrol;
+
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.annotation.Bean;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+@TestConfiguration(proxyBeanMethods = false)
+class PostgresTestConfiguration {
+  @Bean
+  @ServiceConnection
+  PostgreSQLContainer postgres() {
+    return new PostgreSQLContainer("postgres:17")
+      .withDatabaseName("mission_control_test");
+  }
+}
+```
+
+Create the equivalent configuration in `services/logistics/src/test/java/dev/projectms/logistics/PostgresTestConfiguration.java`, using package `dev.projectms.logistics` and database name `logistics_test`. Import each service's configuration with `@Import(PostgresTestConfiguration.class)` in its `@SpringBootTest` classes. Flyway applies the service's migrations to the new database at startup.
 
 From each service directory:
 
@@ -1716,11 +1752,30 @@ From each service directory:
 Test types and what they teach:
 
 | Test | MVP example | Concepts |
-|---|---|---|
+| --- | --- | --- |
 | Unit | Reservation policy and mission transitions without real HTTP/database | C01, C06, C09 |
 | MVC/API | Validation, HTTP status, error format, and idempotency header | C03, C09 |
-| Repository | Balance and attempt persisted in local PostgreSQL | C02, C09 |
+| Repository | Balance and attempt persisted in disposable PostgreSQL | C02, C09 |
 | Cross-process integration | Start both services and call Mission Control, which calls Logistics | C03, C06, C08, C11 |
+
+The implemented JUnit suites are in the following files.
+
+- Mission Control — [unit tests](../../services/mission-control/src/test/java/dev/projectms/missioncontrol/domain/MissionServiceUnitTests.java), [MVC tests](../../services/mission-control/src/test/java/dev/projectms/missioncontrol/api/MissionControllerTests.java), [service integration tests](../../services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionServiceTests.java), and [application startup test](../../services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionControlApplicationTests.java).
+- Logistics — [unit tests](../../services/logistics/src/test/java/dev/projectms/logistics/domain/ReservationServiceUnitTests.java), [MVC tests](../../services/logistics/src/test/java/dev/projectms/logistics/api/ReservationControllerTests.java), [reservation integration tests](../../services/logistics/src/test/java/dev/projectms/logistics/ReservationServiceIntegrationTests.java), and [application startup test](../../services/logistics/src/test/java/dev/projectms/logistics/LogisticsApplicationTests.java).
+
+To run only database-free unit tests from one service directory, use `./gradlew.bat test --tests '*UnitTests'`.
+
+#### Cross-process MVP verification
+
+Build both runnable application JARs from the repository root, then run the [MVP verification script](../../tests/mvp/verify_workflow.py). The script requires Docker, Python 3 and Java 25.
+
+```powershell
+.\services\mission-control\gradlew.bat -p services\mission-control bootJar
+.\services\logistics\gradlew.bat -p services\logistics bootJar
+python tests/mvp/verify_workflow.py
+```
+
+If Java 25 is installed but the default `java` command points to an earlier JDK, pass the path to the Java 25 executable using `--java`. The script starts a separate disposable PostgreSQL instance and both application JARs on available local ports, applies the migrations, seeds inventory, exercises the HTTP endpoints, and verifies persisted data. It simulates an unavailable service and a response delayed after Logistics has committed, including a Mission Control restart before the retry. It then stops the temporary application processes and removes its database container.
 
 Acceptance criteria:
 
@@ -1742,7 +1797,7 @@ Acceptance criteria:
 1. Implement a resumable worker for `PENDING_RECONCILIATION` attempts; M1 already supports manually replaying the same operation.
 2. Add bounded automatic retries, backoff, and jitter only for transient failures. Replay with the same `preparationAttemptId`; a new identity could duplicate the reservation.
 3. Add a Resilience4j circuit breaker programmatically after tests demonstrate timeout/retry behavior. Use `resilience4j-retry` and `resilience4j-circuitbreaker` without an auto-configuration starter; this keeps the exercise independent of compatibility between Spring Boot versions.
-4. Add the BOM-managed Testcontainers modules to repository tests. Each service starts a test PostgreSQL instance, applies its Flyway migrations, and checks constraints/transactions without depending on the developer's persistent database. Use `@DynamicPropertySource` to provide the URL/credentials; add `spring-boot-testcontainers` only if the implementation chooses `@ServiceConnection`.
+4. Extend the existing Testcontainers repository tests from M1 to cover the recovery worker, retry policies, and new persistence scenarios. Reuse the service's PostgreSQL test configuration and isolated Flyway-managed database.
 5. Test Logistics being stopped; slow responses; responses delayed after commit; Mission Control restarts; two concurrent reservations; and replay after success and rejection.
 6. Measure concurrency and set call/connection limits. Mission/attempt IDs should already appear in logs from M1; evaluate metrics and traces here (C08).
 
