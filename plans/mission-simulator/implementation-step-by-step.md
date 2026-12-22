@@ -41,12 +41,12 @@ The IDs match the concept table in [architecture-and-learning-roadmap.md](./arch
 | C01 | Service boundaries and trade-offs | Decide what belongs to Mission Control and Logistics in M1; later decide whether Weather, Vehicle, and History warrant separate services |
 | C02 | Data ownership / database per service | Separate schemas and migrations in M1; dedicated roles in M6; optional database isolation in M7 |
 | C03 | Communication, APIs, and contracts; HTTP versus events | OpenAPI, Swagger UI, and REST in M0/M1; compare with Kafka events in M5 |
-| C04 | Resilience: timeouts, retries, circuit breakers, and bulkheads | Bounded timeout and retry in M2; circuit breakers and concurrency limits later |
+| C04 | Resilience: timeouts, retries, circuit breakers, and bulkheads | Basic timeouts in M1; bounded retries, circuit breaker, and concurrency limits in M2 |
 | C05 | Eventual consistency, Saga, and compensation | Persisted Saga and reservation release in M4 |
 | C06 | Idempotency, duplicates, and delivery | Mission key and attempt ID in M1; idempotent consumer in M5 |
 | C07 | Fan-out, performance, and backpressure | Chained calls and concurrency in M2/M7 |
 | C08 | Logs, metrics, and traces | Correlation IDs in M1; distributed observability in M6 |
-| C09 | Unit, integration, and contract testing | JUnit from M1; Postgres Testcontainers in M2; consumer contract in M6 |
+| C09 | Unit, integration, and contract testing | JUnit and PostgreSQL Testcontainers from M1; recovery and resilience tests in M2; consumer contract in M6 |
 | C10 | Transactional outbox | Write the mission change and event in the same local commit in M5 |
 | C11 | Configuration, health, and independent deployment | Separate builds from M0; containers and health checks in M6/M7 |
 | C12 | Gateway, discovery, and load balancing | Optional exercise in M7, after several services exist |
@@ -1792,16 +1792,1902 @@ Acceptance criteria:
 
 ## 5. M2 — Failures, Timeouts, Retries, Concurrency, and Integration Tests
 
-**Concepts:** C04, C06, C07, and C09.
+**Concepts:** C04 (resilience), C06 (idempotency), C07 (concurrency and backpressure), C08 (correlation and measurement), and C09 (testing).
 
-1. Implement a resumable worker for `PENDING_RECONCILIATION` attempts; M1 already supports manually replaying the same operation.
-2. Add bounded automatic retries, backoff, and jitter only for transient failures. Replay with the same `preparationAttemptId`; a new identity could duplicate the reservation.
-3. Add a Resilience4j circuit breaker programmatically after tests demonstrate timeout/retry behavior. Use `resilience4j-retry` and `resilience4j-circuitbreaker` without an auto-configuration starter; this keeps the exercise independent of compatibility between Spring Boot versions.
-4. Extend the existing Testcontainers repository tests from M1 to cover the recovery worker, retry policies, and new persistence scenarios. Reuse the service's PostgreSQL test configuration and isolated Flyway-managed database.
-5. Test Logistics being stopped; slow responses; responses delayed after commit; Mission Control restarts; two concurrent reservations; and replay after success and rejection.
-6. Measure concurrency and set call/connection limits. Mission/attempt IDs should already appear in logs from M1; evaluate metrics and traces here (C08).
+Mission Control automatically resumes incomplete fuel reservations, limits synchronous retries, stops sending calls when Logistics is unhealthy, and prevents unbounded concurrent calls. The original mission and preparation attempt identities survive process restarts. Logistics continues to own inventory and to enforce idempotency.
 
-**Acceptance:** repeated failures do not duplicate reservations, pending states can be resumed, the system does not hold threads/database connections indefinitely, and tests do not depend on execution order.
+M1 already persists a mission before calling Logistics. Its limitation is that a caller must repeat the original POST to recover an unknown result. Imagine the control room receives `202 Accepted` and closes its browser. Logistics may have reserved the fuel, yet Mission Control could remain pending indefinitely. M2 gives Mission Control a durable recovery process that can complete the operation even when no caller returns.
+
+For the theory behind the existing transaction boundaries and reconciliation, revisit [Distributed workflows and the Saga pattern](lessons/distributed-workflows-and-saga.md) and [Idempotency keys](lessons/idempotency-key.md).
+
+### 5.1 Design the recovery workflow
+
+Keep the existing public mission states and HTTP contract. Add internal scheduling information to the preparation attempt.
+
+```mermaid
+flowchart TD
+    POST["POST /missions"] --> SAVE["Create or load mission + attempt"]
+    SAVE --> CHECK{"Terminal result?"}
+    CHECK -->|Yes| DONE["Return saved mission"]
+    CHECK -->|No| CLAIM["Acquire a short database lease"]
+    WORKER["Scheduled recovery worker"] --> DUE["Find one due pending attempt"]
+    DUE --> CLAIM
+    CLAIM -->|Already leased| PENDING["Return or leave pending"]
+    CLAIM -->|Acquired and committed| CALL["Call Logistics with saved attempt ID"]
+    CALL -->|Confirmed success or rejection| RESULT["Record terminal result"]
+    CALL -->|Transient or deferred failure| RETRY["Persist next retry time"]
+    CALL -->|Permanent error or budget exhausted| PAUSE["Persist pending reconciliation, pause automatic work"]
+    RETRY --> DUE
+    RESULT --> DONE
+    classDef mission fill:#E5EEFF,stroke:#1D4ED8,color:#13263E
+    classDef remote fill:#DDF5F0,stroke:#087D78,color:#13263E
+    classDef waiting fill:#FFF2D7,stroke:#A05C08,color:#13263E
+    classDef paused fill:#FFE8E8,stroke:#B63D4A,color:#13263E
+    class SAVE,CLAIM,RESULT,DONE mission
+    class CALL remote
+    class WORKER,DUE,PENDING,RETRY waiting
+    class PAUSE paused
+```
+
+The same `prepare()` operation handles both the public POST and the background worker. Only a caller that owns a database lease performs a preparation round. A lease is temporary ownership of an unfinished operation. Its token identifies the current worker's claim and expires if that worker crashes. The `preparationAttemptId` remains the business identity sent to Logistics across every round.
+
+| Layer | Responsibility |
+| --- | --- |
+| `MissionService` | Select the next business action, perform one bounded preparation round, persist the outcome. |
+| `MissionRepository` | Store the recovery schedule, obtain leases atomically, and reject stale updates from an older lease. |
+| `PreparationRecoveryWorker` | Poll for due work in small sequential batches. |
+| `LogisticsClient` | Perform HTTP calls and classify confirmed results and uncertain failures. |
+| `LogisticsResilience` | Limit concurrent calls and compose retry and circuit-breaker policies. |
+| Logistics | Process or replay the same attempt atomically. |
+
+Three quantities need to stay distinct. An attempt ID identifies the requested reservation. A lease token identifies one temporary ownership of the attempt. A failed round records one group of outbound calls that ended without confirmation.
+
+The public status remains `PENDING_RECONCILIATION` while the outcome is uncertain, including when automatic work is paused. The caller can query the mission and explicitly repeat the same POST. If another thread already holds the lease, the POST returns its current state, potentially `202 Accepted`. A terminal replay returns the persisted result.
+
+### 5.2 Add the recovery fields with Flyway
+
+Create `services/mission-control/src/main/resources/db/migration/V2__add_preparation_recovery.sql`.
+
+```sql
+alter table mission_control.preparation_attempts
+    add column next_retry_at timestamptz default (now() + interval '5 seconds'),
+    add column failed_rounds integer not null default 0 check (failed_rounds >= 0),
+    add column last_failure varchar(64),
+    add column lease_token uuid,
+    add column lease_until timestamptz,
+    add constraint preparation_lease_pair check (
+        (lease_token is null and lease_until is null)
+        or (lease_token is not null and lease_until is not null)
+    );
+
+update mission_control.preparation_attempts
+set next_retry_at = null
+where status in ('RESOURCES_RESERVED', 'REJECTED');
+
+create index preparation_due_idx
+    on mission_control.preparation_attempts (next_retry_at, preparation_attempt_id)
+    where status in ('PENDING', 'PENDING_RECONCILIATION')
+      and next_retry_at is not null;
+```
+
+| Field | Role |
+| --- | --- |
+| `next_retry_at` | The earliest time the worker may claim an attempt. A null value disables automatic recovery for that row. |
+| `failed_rounds` | Number of completed preparation rounds that ended without a confirmed result. |
+| `last_failure` | A short machine-readable failure code for operational inspection. |
+| `lease_token` | Identifies the current claim. |
+| `lease_until` | Expiration time for ownership if an application crashes. |
+
+Existing terminal M1 rows receive no recovery schedule. Existing pending rows become eligible after a short grace period. A new mission also receives a five-second grace period, allowing the initiating POST to claim it first. If the POST crashes after the initial commit, the worker can still recover the original `PENDING` row when it becomes due.
+
+The partial index helps PostgreSQL find unfinished scheduled operations. Its query condition excludes terminal and paused rows.
+
+Preserve the applied V1 migration and all existing development data. Flyway applies V2 when Mission Control starts. Logistics has no new migration in M2. Check the history in IntelliJ or Studio using this read-only query.
+
+```sql
+select version, description, success
+from mission_control.flyway_schema_history
+order by installed_rank;
+
+select version, description, success
+from logistics.flyway_schema_history
+order by installed_rank;
+```
+
+Mission Control should have successful V1 and V2 rows. Logistics should still have its successful V1 row. [Flyway migration lesson](lessons/flyway.md) · [PostgreSQL partial indexes](https://www.postgresql.org/docs/17/indexes-partial.html)
+
+### 5.3 Configure bounded calls and distinguish failures
+
+In `services/mission-control/build.gradle`, add the two Resilience4j modules inside the existing `dependencies` block.
+
+```groovy
+implementation 'io.github.resilience4j:resilience4j-retry:2.4.0'
+implementation 'io.github.resilience4j:resilience4j-circuitbreaker:2.4.0'
+```
+
+Keep these modules at the same version. The programmatic configuration below uses the core library and avoids depending on a Spring Boot auto-configuration starter. [Retry 2.4.0](https://central.sonatype.com/artifact/io.github.resilience4j/resilience4j-retry/2.4.0) · [Circuit Breaker 2.4.0](https://central.sonatype.com/artifact/io.github.resilience4j/resilience4j-circuitbreaker/2.4.0)
+
+Replace `services/mission-control/src/main/resources/application.yaml` with the following content. Keep the environment-variable names used in M1.
+
+```yaml
+server:
+  port: ${SERVER_PORT:8081}
+  tomcat:
+    threads:
+      max: 32
+      min-spare: 4
+    accept-count: 64
+    max-connections: 128
+
+projectms:
+  logistics:
+    base-url: ${LOGISTICS_BASE_URL:http://localhost:8082}
+    connect-timeout-ms: 1000
+    read-timeout-ms: 3000
+    retry-max-attempts: 3
+    retry-base-ms: 200
+    max-concurrent-calls: 8
+  recovery:
+    enabled: true
+    poll-delay-ms: 1000
+    batch-size: 3
+    lease-seconds: 30
+    max-failed-rounds: 8
+
+spring:
+  application:
+    name: mission-control
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:15432/postgres?currentSchema=mission_control}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 2000
+  flyway:
+    default-schema: mission_control
+    schemas: mission_control
+    user: ${DB_MIGRATOR_USERNAME:${DB_USERNAME:postgres}}
+    password: ${DB_MIGRATOR_PASSWORD:${DB_PASSWORD:postgres}}
+
+springdoc:
+  swagger-ui:
+    url: /openapi.yaml
+    disable-swagger-default-url: true
+
+logging:
+  structured:
+    format:
+      console: logstash
+```
+
+These are initial learning values. Tune them after observing the workflow.
+
+| Setting | Initial value | Reason |
+| --- | ---: | --- |
+| Connect timeout | 1 second | Avoid waiting indefinitely for a new connection. |
+| Read timeout | 3 seconds | Detect an unavailable or silent responder. |
+| Retry maximum attempts | 3 | Includes the first HTTP attempt, so at most two inline retries. |
+| Retry base delay | 200 ms | Exponential delay with jitter between inline attempts. |
+| Concurrent logical Logistics calls | 8 | Fail fast when all permits are occupied, including calls sleeping between retries. |
+| Worker poll delay | 1 second | Wait after the previous poll finishes. |
+| Worker batch | 3 | Claim and handle up to three attempts sequentially per poll. |
+| Lease duration | 30 seconds | Allow a typical preparation round to finish and recover abandoned claims later. |
+| Failed round budget | 8 | Pause automatic work after repeated unconfirmed rounds. |
+
+With the configured backoff, the two inline waits are approximately 100–300 ms and 200–600 ms. For a small response from this controlled service, three attempts may consume roughly 13 seconds if each uses both its connection and read timeouts. Lease expiry leaves room for that typical round. A socket read timeout measures waiting for data, and a response that continuously sends data can exceed that estimate. An HTTP client or proxy in front of Mission Control must use a suitable request deadline, and a stricter end-to-end deadline requires testing cancellation semantics separately. The workflow retains no database transaction while it waits on Logistics. [Spring HTTP client timeout configuration](https://docs.spring.io/spring-framework/docs/7.1.0/javadoc-api/org/springframework/http/client/SimpleClientHttpRequestFactory.html) · [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)
+
+#### 1. Represent uncertain outcomes
+
+In M1 an empty `Optional<ReservationResult>` expressed an unknown outcome. A recovery worker also needs to know whether immediate retry, later recovery, or operator investigation is appropriate.
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/client/LogisticsFailure.java`.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import org.jspecify.annotations.Nullable;
+
+public final class LogisticsFailure extends RuntimeException {
+    public enum Kind { TRANSIENT, DEFERRED, PERMANENT }
+
+    private final Kind kind;
+    private final String code;
+    private final int minimumDelaySeconds;
+
+    public LogisticsFailure(Kind kind, String code, int minimumDelaySeconds,
+                            @Nullable Throwable cause) {
+        super(code, cause);
+        this.kind = kind;
+        this.code = code;
+        this.minimumDelaySeconds = minimumDelaySeconds;
+    }
+
+    public Kind kind() {
+        return kind;
+    }
+
+    public String code() {
+        return code;
+    }
+
+    public int minimumDelaySeconds() {
+        return minimumDelaySeconds;
+    }
+}
+```
+
+The classification policy is deliberately explicit.
+
+| HTTP or execution outcome | Classification | Action |
+| --- | --- | --- |
+| Valid HTTP 200 `RESERVED` or `REJECTED` | Confirmed business result | Persist terminal mission state. |
+| Connection or read failure, HTTP 408, 500, 502, 503, 504 | `TRANSIENT` | Bounded inline retry, then persist a later recovery round if needed. |
+| HTTP 429 or HTTP 503 with `Retry-After` | `DEFERRED` | Schedule a later round, honoring the advertised wait when present. |
+| Circuit open or all concurrent-call permits occupied | `DEFERRED` | Persist a later round without calling Logistics immediately. |
+| HTTP 400, 409, other unsupported statuses, invalid reply or mismatched attempt ID | `PERMANENT` | Keep the outcome pending and pause automatic recovery for investigation. |
+
+A Logistics `409` indicates an inconsistent reuse of an internal attempt ID. Mission Control must never interpret it as a fuel rejection or generate a new attempt to bypass it. A known business rejection is an HTTP 200 response with a valid `REJECTED` result.
+
+#### 2. Configure retry and the circuit breaker programmatically
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/client/LogisticsClientConfiguration.java`.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.core.IntervalFunction;
+import io.github.resilience4j.retry.Retry;
+import io.github.resilience4j.retry.RetryConfig;
+import java.time.Duration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
+
+@Configuration(proxyBeanMethods = false)
+class LogisticsClientConfiguration {
+    private static final Logger log = LoggerFactory.getLogger(LogisticsClientConfiguration.class);
+
+    @Bean
+    RestClient logisticsRestClient(
+            RestClient.Builder builder,
+            @Value("${projectms.logistics.base-url}") String baseUrl,
+            @Value("${projectms.logistics.connect-timeout-ms}") int connectTimeout,
+            @Value("${projectms.logistics.read-timeout-ms}") int readTimeout) {
+        var factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(connectTimeout);
+        factory.setReadTimeout(readTimeout);
+        return builder.baseUrl(baseUrl).requestFactory(factory).build();
+    }
+
+    @Bean
+    Retry logisticsRetry(
+            @Value("${projectms.logistics.retry-max-attempts}") int maxAttempts,
+            @Value("${projectms.logistics.retry-base-ms}") long baseWaitMs) {
+        var config = RetryConfig.custom()
+                .maxAttempts(maxAttempts)
+                .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(baseWaitMs, 2.0, 0.5))
+                .retryOnException(ex -> ex instanceof LogisticsFailure failure
+                        && failure.kind() == LogisticsFailure.Kind.TRANSIENT)
+                .build();
+
+        Retry retry = Retry.of("logistics", config);
+        retry.getEventPublisher().onRetry(event -> log.atWarn()
+                .addKeyValue("dependency", "logistics")
+                .addKeyValue("retryAttempt", event.getNumberOfRetryAttempts())
+                .addKeyValue("waitMs", event.getWaitInterval().toMillis())
+                .log("Retrying Logistics"));
+        return retry;
+    }
+
+    @Bean
+    CircuitBreaker logisticsCircuitBreaker() {
+        var config = CircuitBreakerConfig.custom()
+                .slidingWindowSize(6)
+                .minimumNumberOfCalls(4)
+                .failureRateThreshold(50)
+                .slowCallDurationThreshold(Duration.ofSeconds(2))
+                .slowCallRateThreshold(75)
+                .waitDurationInOpenState(Duration.ofSeconds(10))
+                .permittedNumberOfCallsInHalfOpenState(2)
+                .ignoreException(ex -> ex instanceof LogisticsFailure failure
+                        && failure.kind() != LogisticsFailure.Kind.TRANSIENT)
+                .build();
+
+        CircuitBreaker breaker = CircuitBreaker.of("logistics", config);
+        breaker.getEventPublisher().onStateTransition(event -> log.atInfo()
+                .addKeyValue("dependency", "logistics")
+                .addKeyValue("transition", event.getStateTransition().name())
+                .log("Logistics circuit changed state"));
+        return breaker;
+    }
+}
+```
+
+A **retry** repeats an operation that encountered a recoverable failure. Exponential backoff increases the delay after repeated failures, and jitter distributes those delays so that many clients are less likely to retry simultaneously.
+
+A **circuit breaker** maintains recent outcomes for a dependency. While closed, requests are allowed. Once enough failures or slow calls are observed, it opens and refuses requests for ten seconds. Subsequent calls can move it to half-open, where a limited number of probes decide whether the dependency has recovered. The configuration uses a small six-call window and a minimum of four recorded calls so the transitions are easy to reproduce locally. Legitimate business rejections count as successful HTTP calls. Permanent integration failures and local deferrals are excluded from breaker statistics.
+
+Configure and test the retry policy first, then test the breaker with a retry budget of one in the focused unit tests in section 5.6. A circuit breaker is local to each Mission Control process. The durable PostgreSQL lease handles coordination across instances. [Resilience4j Retry](https://resilience4j.readme.io/docs/retry) · [Resilience4j Circuit Breaker](https://resilience4j.readme.io/docs/circuitbreaker)
+
+#### 3. Bound concurrent remote operations
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/client/LogisticsResilience.java`.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.retry.Retry;
+import java.util.concurrent.Semaphore;
+import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+@Component
+class LogisticsResilience {
+    private static final Logger log = LoggerFactory.getLogger(LogisticsResilience.class);
+    private final Retry retry;
+    private final CircuitBreaker breaker;
+    private final Semaphore permits;
+    private final int capacity;
+
+    LogisticsResilience(
+            @Qualifier("logisticsRetry") Retry retry,
+            @Qualifier("logisticsCircuitBreaker") CircuitBreaker breaker,
+            @Value("${projectms.logistics.max-concurrent-calls}") int capacity) {
+        this.retry = retry;
+        this.breaker = breaker;
+        this.capacity = capacity;
+        this.permits = new Semaphore(capacity);
+    }
+
+    ReservationResult execute(Supplier<ReservationResult> call) {
+        if (!permits.tryAcquire()) {
+            throw new LogisticsFailure(LogisticsFailure.Kind.DEFERRED, "CALL_LIMIT", 1, null);
+        }
+
+        try {
+            log.atInfo()
+                    .addKeyValue("dependency", "logistics")
+                    .addKeyValue("activeCalls", capacity - permits.availablePermits())
+                    .log("Logistics call admitted");
+
+            var guardedCall = CircuitBreaker.decorateSupplier(breaker, call);
+            return Retry.decorateSupplier(retry, guardedCall).get();
+        } catch (CallNotPermittedException ex) {
+            throw new LogisticsFailure(LogisticsFailure.Kind.DEFERRED, "CIRCUIT_OPEN", 10, ex);
+        } finally {
+            permits.release();
+        }
+    }
+}
+```
+
+The semaphore is a **bulkhead**, limiting the resources one dependency may occupy. Each admitted round uses one permit until all inline retries finish. If no permit is available, the service persists a deferred outcome and releases the HTTP caller. There is no unbounded in-memory queue of outbound work.
+
+The decorator order matters. Each network attempt passes through the circuit breaker because Retry wraps the breaker-protected call. Once the breaker opens, a further retry receives `CallNotPermittedException`, which is outside the configured transient retry predicate. The client then returns a deferred failure to the application service. The circuit breaker limits calls according to observed health, while the semaphore limits concurrency.
+
+#### 4. Replace the HTTP client
+
+Replace `services/mission-control/src/main/java/dev/projectms/missioncontrol/client/LogisticsClient.java` with the following content.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.io.EOFException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
+
+@Component
+public class LogisticsClient {
+    private final RestClient restClient;
+    private final LogisticsResilience resilience;
+
+    public LogisticsClient(@Qualifier("logisticsRestClient") RestClient restClient,
+                           LogisticsResilience resilience) {
+        this.restClient = restClient;
+        this.resilience = resilience;
+    }
+
+    public ReservationResult reserve(Mission mission) {
+        return resilience.execute(() -> reserveOnce(mission));
+    }
+
+    private ReservationResult reserveOnce(Mission mission) {
+        try {
+            var reply = restClient.put()
+                    .uri("/internal/reservation-attempts/{attemptId}", mission.preparationAttemptId())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(new ReservationRequest(mission.missionId(), "FUEL-UNIT", mission.fuelUnits()))
+                    .retrieve()
+                    .body(ReservationReply.class);
+
+            if (reply == null || !mission.preparationAttemptId().equals(reply.attemptId())) {
+                throw invalidReply();
+            }
+            if (reply.status() == ReservationResult.Status.RESERVED
+                    && reply.reservationId() != null && reply.rejectionReason() == null) {
+                return new ReservationResult(ReservationResult.Status.RESERVED, reply.reservationId(), null);
+            }
+            if (reply.status() == ReservationResult.Status.REJECTED
+                    && reply.reservationId() == null && reply.rejectionReason() != null) {
+                return new ReservationResult(ReservationResult.Status.REJECTED, null, reply.rejectionReason());
+            }
+            throw invalidReply();
+        } catch (RestClientResponseException ex) {
+            throw classifyStatus(ex);
+        } catch (ResourceAccessException ex) {
+            throw new LogisticsFailure(LogisticsFailure.Kind.TRANSIENT, "TRANSPORT", 0, ex);
+        } catch (RestClientException ex) {
+            // RestClient can wrap a socket failure while reading the response.
+            if (ex.contains(SocketTimeoutException.class) || ex.contains(SocketException.class)
+                    || ex.contains(EOFException.class) || ex.contains(UnknownHostException.class)) {
+                throw new LogisticsFailure(LogisticsFailure.Kind.TRANSIENT, "TRANSPORT", 0, ex);
+            }
+            throw new LogisticsFailure(LogisticsFailure.Kind.PERMANENT, "INVALID_REPLY", 0, ex);
+        }
+    }
+
+    private LogisticsFailure classifyStatus(RestClientResponseException ex) {
+        int status = ex.getStatusCode().value();
+        @Nullable HttpHeaders headers = ex.getResponseHeaders();
+        String code = "HTTP_" + status;
+        if (status == 429 || (status == 503 && headers != null
+                && headers.getFirst("Retry-After") != null)) {
+            return new LogisticsFailure(LogisticsFailure.Kind.DEFERRED, code, retryAfterSeconds(headers), ex);
+        }
+
+        if (status == 408 || status == 500 || status == 502 || status == 503 || status == 504) {
+            return new LogisticsFailure(LogisticsFailure.Kind.TRANSIENT, code, 0, ex);
+        }
+        return new LogisticsFailure(LogisticsFailure.Kind.PERMANENT, code, 0, ex);
+    }
+
+    private int retryAfterSeconds(@Nullable HttpHeaders headers) {
+        @Nullable String value = headers == null ? null : headers.getFirst("Retry-After");
+        if (value == null) {
+            return 30;
+        }
+
+        long seconds;
+        try {
+            seconds = Long.parseLong(value.trim());
+        } catch (NumberFormatException ex) {
+            try {
+                Instant retryAt = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                seconds = Duration.between(Instant.now(), retryAt).toSeconds() + 1;
+            } catch (DateTimeParseException invalidDate) {
+                return 30;
+            }
+        }
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(30, seconds));
+    }
+
+    private LogisticsFailure invalidReply() {
+        return new LogisticsFailure(LogisticsFailure.Kind.PERMANENT, "INVALID_REPLY", 0, null);
+    }
+
+    private record ReservationRequest(UUID missionId, String fuelSku, int quantity) {}
+
+    private record ReservationReply(
+            @Nullable UUID attemptId,
+            ReservationResult.@Nullable Status status,
+            @Nullable UUID reservationId,
+            @Nullable String rejectionReason) {}
+}
+```
+
+The client now returns a confirmed `ReservationResult` or throws the classified failure. The retry decorator surrounds the entire single HTTP attempt and reply validation. Every successive call is constructed from the same immutable `Mission` object, so the URL and request body retain the same attempt ID, mission ID, SKU and quantity. `Retry-After` may be a number of seconds or an HTTP date. Deferred responses wait at least the supplied delay, with a 30-second fallback.
+
+### 5.4 Persist claims and resume preparation
+
+#### 1. Define the lease ownership type
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/PreparationClaim.java`.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import java.util.UUID;
+
+public record PreparationClaim(Mission mission, UUID token, int failedRounds) {}
+```
+
+The token here identifies one short-lived database claim. It is generated separately from the durable preparation attempt ID and is used only inside Mission Control.
+
+#### 2. Extend the Mission Repository
+
+Replace `services/mission-control/src/main/java/dev/projectms/missioncontrol/persistence/MissionRepository.java`.
+
+```java
+package dev.projectms.missioncontrol.persistence;
+
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.PreparationClaim;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Repository
+public class MissionRepository {
+    private static final String SELECT_MISSION = """
+            select m.mission_id, m.mission_name, m.fuel_units,
+                   a.preparation_attempt_id, a.status,
+                   a.reservation_id, a.rejection_reason
+            from mission_control.missions m
+            join mission_control.preparation_attempts a on a.mission_id = m.mission_id
+            """;
+
+    private final JdbcTemplate jdbc;
+    private final int leaseSeconds;
+
+    public MissionRepository(JdbcTemplate jdbc,
+            @Value("${projectms.recovery.lease-seconds}") int leaseSeconds) {
+        this.jdbc = jdbc;
+        this.leaseSeconds = leaseSeconds;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 5)
+    public Mission createOrLoad(String key, String missionName, int fuelUnits) {
+        var inserted = jdbc.query("""
+                insert into mission_control.missions (idempotency_key, mission_name, fuel_units)
+                values (?, ?, ?)
+                on conflict (idempotency_key) do nothing
+                returning mission_id
+                """, (row, rowNumber) ->
+                Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+                key, missionName, fuelUnits);
+
+        if (!inserted.isEmpty()) {
+            jdbc.update("""
+                    insert into mission_control.preparation_attempts (mission_id)
+                    values (?)
+                    """, inserted.getFirst());
+        }
+
+        return findMission(SELECT_MISSION + " where m.idempotency_key = ?", key).orElseThrow();
+    }
+
+    public Optional<Mission> findById(UUID missionId) {
+        return findMission(SELECT_MISSION + " where m.mission_id = ?", missionId);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 5)
+    public Optional<PreparationClaim> claimForMission(UUID missionId) {
+        UUID token = UUID.randomUUID();
+        return claim("""
+                update mission_control.preparation_attempts
+                set lease_token = ?, lease_until = clock_timestamp() + (? * interval '1 second')
+                where mission_id = ?
+                  and status in ('PENDING', 'PENDING_RECONCILIATION')
+                  and (lease_until is null or lease_until <= clock_timestamp())
+                returning mission_id, lease_token, failed_rounds
+                """, token, leaseSeconds, missionId);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 5)
+    public Optional<PreparationClaim> claimNext() {
+        UUID token = UUID.randomUUID();
+        return claim("""
+                with candidate as (
+                    select mission_id
+                    from mission_control.preparation_attempts
+                    where status in ('PENDING', 'PENDING_RECONCILIATION')
+                      and next_retry_at <= clock_timestamp()
+                      and (lease_until is null or lease_until <= clock_timestamp())
+                    order by next_retry_at, preparation_attempt_id
+                    limit 1
+                    for update skip locked
+                )
+                update mission_control.preparation_attempts a
+                set lease_token = ?, lease_until = clock_timestamp() + (? * interval '1 second')
+                from candidate
+                where a.mission_id = candidate.mission_id
+                returning a.mission_id, a.lease_token, a.failed_rounds
+                """, token, leaseSeconds);
+    }
+
+    private Optional<PreparationClaim> claim(String sql, Object... parameters) {
+        var claimed = jdbc.query(sql, (row, rowNumber) -> new ClaimRow(
+                Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+                Objects.requireNonNull(row.getObject("lease_token", UUID.class)), row.getInt("failed_rounds")), parameters);
+
+        return claimed.stream().findFirst().map(row -> new PreparationClaim(
+                findById(row.missionId()).orElseThrow(), row.token(), row.failedRounds()));
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 5)
+    public Mission recordResult(PreparationClaim claim, ReservationResult result) {
+        UUID missionId = claim.mission().missionId();
+        Mission.Status status = result.status() == ReservationResult.Status.RESERVED
+                ? Mission.Status.RESOURCES_RESERVED : Mission.Status.REJECTED;
+
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set status = ?, reservation_id = ?, rejection_reason = ?,
+                    next_retry_at = null, last_failure = null,
+                    lease_token = null, lease_until = null
+                where mission_id = ? and lease_token = ?
+                  and status in ('PENDING', 'PENDING_RECONCILIATION')
+                """, status.name(), result.reservationId(), result.rejectionReason(),
+                missionId, claim.token());
+
+        return findById(missionId).orElseThrow();
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 5)
+    public Mission recordFailure(PreparationClaim claim, String code, @Nullable Integer delaySeconds) {
+        UUID missionId = claim.mission().missionId();
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set status = 'PENDING_RECONCILIATION',
+                    failed_rounds = failed_rounds + 1, last_failure = ?,
+                    next_retry_at = clock_timestamp() + (cast(? as integer) * interval '1 second'),
+                    lease_token = null, lease_until = null
+                where mission_id = ? and lease_token = ?
+                  and status in ('PENDING', 'PENDING_RECONCILIATION')
+                """, code, delaySeconds, missionId, claim.token());
+
+        return findById(missionId).orElseThrow();
+    }
+
+    private Optional<Mission> findMission(String sql, Object parameter) {
+        return jdbc.query(sql, (row, rowNumber) -> {
+            Mission.Status status = Mission.Status.valueOf(Objects.requireNonNull(row.getString("status")));
+
+            @Nullable ReservationResult result = switch (status) {
+                case PENDING, PENDING_RECONCILIATION -> null;
+                case RESOURCES_RESERVED -> new ReservationResult(
+                        ReservationResult.Status.RESERVED,
+                        Objects.requireNonNull(row.getObject("reservation_id", UUID.class)), null);
+                case REJECTED -> new ReservationResult(
+                        ReservationResult.Status.REJECTED, null,
+                        Objects.requireNonNull(row.getString("rejection_reason")));
+            };
+
+            return new Mission(
+                    Objects.requireNonNull(row.getObject("mission_id", UUID.class)),
+                    Objects.requireNonNull(row.getObject("preparation_attempt_id", UUID.class)),
+                    Objects.requireNonNull(row.getString("mission_name")),
+                    row.getInt("fuel_units"), status, result);
+        }, parameter).stream().findFirst();
+    }
+
+    private record ClaimRow(UUID missionId, UUID token, int failedRounds) {}
+}
+```
+
+The public POST uses `claimForMission()`, which returns an empty result if a different caller already owns an active lease. The worker uses `claimNext()` to acquire one due attempt. The `FOR UPDATE SKIP LOCKED` query lets multiple workers claim different eligible rows without waiting for an already locked candidate. The claim update and mission lookup commit in one short local transaction. Database time determines lease expiry and whether a scheduled retry is due.
+
+Every result or failure update includes the exact lease token. Suppose worker A loses its lease while waiting for Logistics. Worker B claims the same mission with a new token. Even if worker A later receives a reply, its update cannot overwrite worker B's progress. The method reads and returns the current persisted mission.
+
+A lease reduces duplicate work but cannot guarantee that an old HTTP request has stopped at the instant ownership expires. The unchanged Logistics attempt ID and Logistics' unique attempt constraint supply the business-effect guarantee even if calls overlap after a crash. [PostgreSQL row locking and SKIP LOCKED](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
+
+#### 3. Share preparation logic between POST and the worker
+
+Replace `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/MissionService.java`.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import dev.projectms.missioncontrol.client.LogisticsClient;
+import dev.projectms.missioncontrol.client.LogisticsFailure;
+import dev.projectms.missioncontrol.persistence.MissionRepository;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+@Service
+public class MissionService {
+    private static final Logger log = LoggerFactory.getLogger(MissionService.class);
+    private final MissionRepository missions;
+    private final LogisticsClient logistics;
+    private final int maxFailedRounds;
+
+    public MissionService(MissionRepository missions, LogisticsClient logistics,
+            @Value("${projectms.recovery.max-failed-rounds}") int maxFailedRounds) {
+        this.missions = missions;
+        this.logistics = logistics;
+        this.maxFailedRounds = maxFailedRounds;
+    }
+
+    public Mission createOrResume(String key, String missionName, int fuelUnits) {
+        Mission mission = missions.createOrLoad(key, missionName, fuelUnits);
+        if (!mission.missionName().equals(missionName) || mission.fuelUnits() != fuelUnits) {
+            throw new IdempotencyConflictException();
+        }
+        if (!mission.pending()) {
+            return mission;
+        }
+
+        var claim = missions.claimForMission(mission.missionId());
+        return claim.map(this::prepare)
+                .orElseGet(() -> missions.findById(mission.missionId()).orElseThrow());
+    }
+
+    public boolean recoverNext() {
+        var claim = missions.claimNext();
+        if (claim.isEmpty()) {
+            return false;
+        }
+        prepare(claim.get());
+        return true;
+    }
+
+    private Mission prepare(PreparationClaim claim) {
+        Mission mission = claim.mission();
+        long startedAt = System.nanoTime();
+        log.atInfo()
+                .addKeyValue("missionId", mission.missionId())
+                .addKeyValue("preparationAttemptId", mission.preparationAttemptId())
+                .log("Preparing mission");
+
+        try {
+            var result = logistics.reserve(mission);
+            return missions.recordResult(claim, result);
+        } catch (LogisticsFailure failure) {
+            @Nullable Integer delay = nextDelay(claim, failure);
+            log.atWarn()
+                    .addKeyValue("missionId", mission.missionId())
+                    .addKeyValue("preparationAttemptId", mission.preparationAttemptId())
+                    .addKeyValue("failureCode", failure.code())
+                    .addKeyValue("failedRounds", claim.failedRounds() + 1)
+                    .addKeyValue("retryDelaySeconds", delay)
+                    .log("Reservation outcome remains unknown");
+            return missions.recordFailure(claim, failure.code(), delay);
+        } finally {
+            log.atInfo()
+                    .addKeyValue("missionId", mission.missionId())
+                    .addKeyValue("preparationAttemptId", mission.preparationAttemptId())
+                    .addKeyValue("durationMs", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt))
+                    .log("Preparation round finished");
+        }
+    }
+
+    private @Nullable Integer nextDelay(PreparationClaim claim, LogisticsFailure failure) {
+        if (failure.kind() == LogisticsFailure.Kind.PERMANENT
+                || claim.failedRounds() + 1 >= maxFailedRounds) {
+            return null;
+        }
+        int upper = Math.min(60, 2 * (1 << Math.min(claim.failedRounds(), 5)));
+        int jitteredDelay = ThreadLocalRandom.current().nextInt(upper / 2, upper + 1);
+        return Math.max(jitteredDelay, failure.minimumDelaySeconds());
+    }
+
+    public Optional<Mission> findById(UUID missionId) {
+        return missions.findById(missionId);
+    }
+
+    public static final class IdempotencyConflictException extends RuntimeException {}
+}
+```
+
+The initial POST commits the mission and attempt, then obtains and commits a short lease. The service calls Logistics outside either database transaction. A successful response or uncertain failure is saved in a new transaction.
+
+The background process calls `recoverNext()`, which obtains a claim and passes it through the same `prepare()` method. Keep the existing `MissionController.java` and `Mission.java`. Their status and response types already express the M2 outcome.
+
+The retry schedule for completed but unconfirmed rounds has exponentially growing upper bounds of 2, 4, 8, 16, 32, and 60 seconds, with a random delay between half and the full upper bound. A deferred failure can specify a longer minimum. The persisted budget counts failed rounds, including a round deferred by the circuit or capacity limit. After eight failed rounds or a permanent integration failure, the mission stays pending with `next_retry_at = null`. A later explicit POST with the original key can still acquire a new lease and try one round after an operator has resolved the problem. It does not reset the accumulated automatic failure budget.
+
+A direct manual replay is allowed before its scheduled background retry, preserving the M1 replay operation. It must still acquire the lease and pass through the same circuit breaker and bulkhead. Monitor aggressive manual producers and enforce caller rate limits as a later operations concern.
+
+Update the POST description in `contracts/openapi/mission-control.yaml` to make the concurrent-response contract explicit.
+
+```yaml
+      description: >-
+        Replaying the same key and payload returns the existing mission and may
+        resume its saved preparation attempt. A concurrent caller can receive
+        202 while preparation is in progress. Reusing the key with a different
+        payload returns 409. A new key after a rejection creates a new mission.
+```
+
+#### 4. Schedule the worker
+
+Create `services/mission-control/src/main/java/dev/projectms/missioncontrol/domain/PreparationRecoveryWorker.java`.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+@Component
+@ConditionalOnProperty(name = "projectms.recovery.enabled", havingValue = "true", matchIfMissing = true)
+public class PreparationRecoveryWorker {
+    private final MissionService missions;
+    private final int batchSize;
+
+    public PreparationRecoveryWorker(MissionService missions,
+            @Value("${projectms.recovery.batch-size}") int batchSize) {
+        this.missions = missions;
+        this.batchSize = batchSize;
+    }
+
+    @Scheduled(fixedDelayString = "${projectms.recovery.poll-delay-ms}")
+    public void recoverPending() {
+        for (int i = 0; i < batchSize; i++) {
+            if (!missions.recoverNext()) {
+                return;
+            }
+        }
+    }
+}
+```
+
+Replace `services/mission-control/src/main/java/dev/projectms/missioncontrol/MissionControlApplication.java` so Spring enables scheduling.
+
+```java
+package dev.projectms.missioncontrol;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@SpringBootApplication
+@EnableScheduling
+public class MissionControlApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(MissionControlApplication.class, args);
+    }
+}
+```
+
+The worker polls with a fixed delay. After one poll finishes, Spring waits the configured delay before the next. It acquires each lease just before processing that mission, so a batch of slow calls cannot cause the later items' leases to expire while waiting in memory. An unexpected process failure can leave a claim in the database, and its expiry makes the attempt eligible again. [Spring task scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html)
+
+Set `projectms.recovery.enabled=false` in a deterministic test context when the test itself controls the recovery step. The actual service enables the worker by default.
+
+### 5.5 Limit database and web resources and observe the workflow
+
+Mission Control's configuration already supplies eight outbound permits, a ten-connection Hikari pool, a two-second connection acquisition timeout, and bounded Tomcat request threads and connection count. The Hikari timeout limits waiting for a connection from the pool. The mutation transaction timeout limits SQL execution within the transactional methods, and the HTTP call occurs after the database connection has been released.
+
+Replace `services/logistics/src/main/resources/application.yaml` with the following content.
+
+```yaml
+server:
+  port: ${SERVER_PORT:8082}
+  tomcat:
+    threads:
+      max: 32
+      min-spare: 4
+    accept-count: 64
+    max-connections: 128
+
+spring:
+  application:
+    name: logistics
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:15432/postgres?currentSchema=logistics}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 2000
+  flyway:
+    default-schema: logistics
+    schemas: logistics
+    user: ${DB_MIGRATOR_USERNAME:${DB_USERNAME:postgres}}
+    password: ${DB_MIGRATOR_PASSWORD:${DB_PASSWORD:postgres}}
+
+springdoc:
+  swagger-ui:
+    url: /openapi.yaml
+    disable-swagger-default-url: true
+
+logging:
+  structured:
+    format:
+      console: logstash
+```
+
+In `services/logistics/src/main/java/dev/projectms/logistics/domain/ReservationService.java`, update the annotation on `reserve()` to the following.
+
+```java
+@Transactional(isolation = Isolation.READ_COMMITTED, timeout = 5)
+```
+
+Keep the existing reservation transaction and idempotent SQL. Longer transactions can block other attempts competing for the same stock. A local database error can roll back the attempt and deduction together, and Mission Control can safely retry the same ID.
+
+The values limit different resources. The semaphore limits work directed to a particular dependency. Tomcat limits inbound threads and connections. Hikari limits database connections. The recovery batch bounds the number of items processed per poll. These settings are starting points for the local blocking MVC workload. Measure the behavior before choosing deployment capacity. [Spring Boot application properties](https://docs.spring.io/spring-boot/appendix/application-properties/index.html)
+
+Both services now use JSON structured console logs. Their existing `missionId` and `preparationAttemptId` fields enable log correlation across the HTTP boundary. The new retry, circuit-state, active-call, and duration fields support experiments during M2. Full trace-context propagation and exported metrics remain the operations work of M6. [Spring Boot structured logging](https://docs.spring.io/spring-boot/reference/features/logging.html)
+
+### 5.6 Write the unit and PostgreSQL integration tests
+
+Keep the disposable PostgreSQL 17 Testcontainers configuration from M1. Unit and MVC tests use mocks. Repository and application startup tests continue to use an isolated database, and Flyway applies V1 and V2 within each Mission Control test context. Tests that exercise the worker claim a due row explicitly instead of sleeping until the scheduler wakes up. The full cross-process test in section 5.7 runs the actual scheduled worker.
+
+#### 1. Test the resilience policies without Spring or a database
+
+Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/client/LogisticsResilienceTests.java`.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class LogisticsResilienceTests {
+    private final LogisticsClientConfiguration configuration = new LogisticsClientConfiguration();
+    private final ReservationResult result =
+            new ReservationResult(ReservationResult.Status.RESERVED, UUID.randomUUID(), null);
+
+    @Test
+    void retriesTransientFailureWithinTheConfiguredBudget() {
+        var resilience = new LogisticsResilience(configuration.logisticsRetry(3, 10),
+                configuration.logisticsCircuitBreaker(), 2);
+        var calls = new AtomicInteger();
+
+        assertEquals(result, resilience.execute(() -> {
+            if (calls.incrementAndGet() == 1) {
+                throw transientFailure();
+            }
+            return result;
+        }));
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void permanentFailureIsNeverRetried() {
+        var breaker = configuration.logisticsCircuitBreaker();
+        var resilience = new LogisticsResilience(configuration.logisticsRetry(3, 10), breaker, 2);
+        var calls = new AtomicInteger();
+
+        assertThrows(LogisticsFailure.class, () -> resilience.execute(() -> {
+            calls.incrementAndGet();
+            throw new LogisticsFailure(LogisticsFailure.Kind.PERMANENT, "HTTP_409", 0, null);
+        }));
+        assertEquals(1, calls.get());
+        assertEquals(0, breaker.getMetrics().getNumberOfFailedCalls());
+    }
+
+    @Test
+    void repeatedFailuresOpenCircuitAndHealthyProbesCloseIt() {
+        var breaker = configuration.logisticsCircuitBreaker();
+        var resilience = new LogisticsResilience(configuration.logisticsRetry(1, 10), breaker, 2);
+        var calls = new AtomicInteger();
+
+        for (int i = 0; i < 4; i++) {
+            assertThrows(LogisticsFailure.class, () -> resilience.execute(() -> {
+                calls.incrementAndGet();
+                throw transientFailure();
+            }));
+        }
+        assertEquals(CircuitBreaker.State.OPEN, breaker.getState());
+
+        var denied = assertThrows(LogisticsFailure.class, () -> resilience.execute(() -> {
+            calls.incrementAndGet();
+            return result;
+        }));
+        assertEquals("CIRCUIT_OPEN", denied.code());
+        assertEquals(4, calls.get());
+
+        // Advance the state explicitly so this unit test does not sleep for ten seconds.
+        breaker.transitionToHalfOpenState();
+        assertEquals(result, resilience.execute(() -> result));
+        assertEquals(result, resilience.execute(() -> result));
+        assertEquals(CircuitBreaker.State.CLOSED, breaker.getState());
+    }
+
+    @Test
+    void saturatedBulkheadFailsFastAndReleasesItsPermit() throws Exception {
+        var resilience = new LogisticsResilience(configuration.logisticsRetry(1, 10),
+                configuration.logisticsCircuitBreaker(), 1);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var first = executor.submit(() -> resilience.execute(() -> {
+                entered.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Test call was not released");
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return result;
+            }));
+
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var denied = assertThrows(LogisticsFailure.class, () -> resilience.execute(() -> result));
+                assertEquals("CALL_LIMIT", denied.code());
+            } finally {
+                release.countDown();
+            }
+            assertEquals(result, first.get(5, TimeUnit.SECONDS));
+            assertEquals(result, resilience.execute(() -> result));
+        }
+    }
+
+    private LogisticsFailure transientFailure() {
+        return new LogisticsFailure(LogisticsFailure.Kind.TRANSIENT, "TRANSPORT", 0, null);
+    }
+}
+```
+
+The tests demonstrate retry, permanent-error exclusion, open and half-open breaker states, and a fail-fast bulkhead. The half-open transition is explicit to make the unit test deterministic. The five-second latch bounds the concurrency test and ensures its resources are released.
+
+#### 2. Test the actual HTTP request mapping and failure classification
+
+Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/client/LogisticsClientTests.java`.
+
+```java
+package dev.projectms.missioncontrol.client;
+
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.SocketTimeoutException;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.mock.http.client.MockClientHttpResponse;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+
+class LogisticsClientTests {
+    private final UUID missionId = UUID.randomUUID();
+    private final UUID attemptId = UUID.randomUUID();
+    private final Mission mission = new Mission(missionId, attemptId, "Lunar Survey", 10,
+            Mission.Status.PENDING, null);
+    private final String url = "http://logistics/internal/reservation-attempts/" + attemptId;
+    private MockRestServiceServer server;
+    private LogisticsClient client;
+
+    @BeforeEach
+    void setUp() {
+        var builder = RestClient.builder().baseUrl("http://logistics");
+        server = MockRestServiceServer.bindTo(builder).build();
+        var configuration = new LogisticsClientConfiguration();
+        var resilience = new LogisticsResilience(configuration.logisticsRetry(3, 10),
+                configuration.logisticsCircuitBreaker(), 2);
+        client = new LogisticsClient(builder.build(), resilience);
+    }
+
+    @Test
+    void retryUsesExactlyTheSameAttemptAndRequestBody() {
+        UUID reservationId = UUID.randomUUID();
+        String request = """
+                {"missionId":"%s","fuelSku":"FUEL-UNIT","quantity":10}
+                """.formatted(missionId);
+
+        server.expect(requestTo(url)).andExpect(method(HttpMethod.PUT))
+                .andExpect(content().json(request))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+
+        server.expect(requestTo(url)).andExpect(method(HttpMethod.PUT))
+                .andExpect(content().json(request))
+                .andRespond(withSuccess("""
+                        {"attemptId":"%s","status":"RESERVED","reservationId":"%s"}
+                        """.formatted(attemptId, reservationId), MediaType.APPLICATION_JSON));
+
+        assertEquals(reservationId, client.reserve(mission).reservationId());
+        server.verify();
+    }
+
+    @Test
+    void timeoutWhileReadingResponseIsStillTransient() {
+        UUID reservationId = UUID.randomUUID();
+        server.expect(requestTo(url)).andRespond(request -> {
+            var response = new MockClientHttpResponse(new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw new SocketTimeoutException("simulated reply timeout");
+                }
+            }, HttpStatus.OK);
+            response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return response;
+        });
+        server.expect(requestTo(url)).andRespond(withSuccess("""
+                {"attemptId":"%s","status":"RESERVED","reservationId":"%s"}
+                """.formatted(attemptId, reservationId), MediaType.APPLICATION_JSON));
+
+        assertEquals(reservationId, client.reserve(mission).reservationId());
+        server.verify();
+    }
+
+    @Test
+    void businessRejectionIsAConfirmedOutcome() {
+        server.expect(requestTo(url)).andRespond(withSuccess("""
+                {"attemptId":"%s","status":"REJECTED","rejectionReason":"Insufficient inventory"}
+                """.formatted(attemptId), MediaType.APPLICATION_JSON));
+
+        assertEquals(ReservationResult.Status.REJECTED, client.reserve(mission).status());
+        server.verify();
+    }
+
+    @Test
+    void conflictPausesAutomaticRecovery() {
+        server.expect(requestTo(url)).andRespond(withStatus(HttpStatus.CONFLICT));
+
+        var failure = assertThrows(LogisticsFailure.class, () -> client.reserve(mission));
+        assertEquals(LogisticsFailure.Kind.PERMANENT, failure.kind());
+        assertEquals("HTTP_409", failure.code());
+        server.verify();
+    }
+
+    @Test
+    void rateLimitingIsDeferredWithoutImmediateRetry() {
+        server.expect(requestTo(url)).andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS)
+                .header("Retry-After", "90"));
+
+        var failure = assertThrows(LogisticsFailure.class, () -> client.reserve(mission));
+        assertEquals(LogisticsFailure.Kind.DEFERRED, failure.kind());
+        assertEquals(90, failure.minimumDelaySeconds());
+        server.verify();
+    }
+
+    @Test
+    void replyForDifferentAttemptIsUncertainAndMustNotBeRecorded() {
+        server.expect(requestTo(url)).andRespond(withSuccess("""
+                {"attemptId":"%s","status":"RESERVED","reservationId":"%s"}
+                """.formatted(UUID.randomUUID(), UUID.randomUUID()), MediaType.APPLICATION_JSON));
+
+        var failure = assertThrows(LogisticsFailure.class, () -> client.reserve(mission));
+        assertEquals("INVALID_REPLY", failure.code());
+        assertEquals(LogisticsFailure.Kind.PERMANENT, failure.kind());
+        server.verify();
+    }
+}
+```
+
+`MockRestServiceServer` checks the HTTP request URI, verb and JSON without starting Logistics. The first test verifies that a 503 followed by a success uses exactly the same reservation path and payload. The timeout test verifies that a failure while reading the response is also retried, even when Spring wraps the socket exception. The remaining cases verify terminal business rejection, paused conflict, deferred throttling, and mismatched reply detection.
+
+#### 3. Update the Mission Service unit tests for the claim-based API
+
+Replace `services/mission-control/src/test/java/dev/projectms/missioncontrol/domain/MissionServiceUnitTests.java`.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import dev.projectms.missioncontrol.client.LogisticsClient;
+import dev.projectms.missioncontrol.client.LogisticsFailure;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import dev.projectms.missioncontrol.persistence.MissionRepository;
+import java.util.Optional;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class MissionServiceUnitTests {
+    private static final String KEY = "mission-key";
+    private static final String NAME = "Lunar Survey";
+    private static final int FUEL_UNITS = 10;
+
+    @Mock MissionRepository missions;
+    @Mock LogisticsClient logistics;
+
+    private MissionService service;
+    private final UUID missionId = UUID.randomUUID();
+    private final UUID attemptId = UUID.randomUUID();
+    private final Mission pending = new Mission(missionId, attemptId, NAME, FUEL_UNITS,
+            Mission.Status.PENDING, null);
+    private final PreparationClaim claim = new PreparationClaim(pending, UUID.randomUUID(), 0);
+
+    @BeforeEach
+    void setUp() {
+        service = new MissionService(missions, logistics, 8);
+    }
+
+    @Test
+    void completedMissionReturnsStoredResultWithoutCallingLogisticsAgain() {
+        var result = new ReservationResult(ReservationResult.Status.RESERVED, UUID.randomUUID(), null);
+        var saved = new Mission(missionId, attemptId, NAME, FUEL_UNITS, Mission.Status.RESOURCES_RESERVED, result);
+        when(missions.createOrLoad(KEY, NAME, FUEL_UNITS)).thenReturn(saved);
+
+        assertEquals(saved, service.createOrResume(KEY, NAME, FUEL_UNITS));
+        verifyNoInteractions(logistics);
+    }
+
+    @Test
+    void sameKeyWithDifferentRequestConflictsBeforeCallingLogistics() {
+        when(missions.createOrLoad(KEY, NAME, 20)).thenReturn(pending);
+        when(missions.createOrLoad(KEY, "Other mission", FUEL_UNITS)).thenReturn(pending);
+
+        assertThrows(MissionService.IdempotencyConflictException.class,
+                () -> service.createOrResume(KEY, NAME, 20));
+        assertThrows(MissionService.IdempotencyConflictException.class,
+                () -> service.createOrResume(KEY, "Other mission", FUEL_UNITS));
+        verifyNoInteractions(logistics);
+    }
+
+    @Test
+    void concurrentCallerReturnsCurrentStateWhenLeaseIsAlreadyOwned() {
+        when(missions.createOrLoad(KEY, NAME, FUEL_UNITS)).thenReturn(pending);
+        when(missions.claimForMission(missionId)).thenReturn(Optional.empty());
+        when(missions.findById(missionId)).thenReturn(Optional.of(pending));
+
+        assertEquals(pending, service.createOrResume(KEY, NAME, FUEL_UNITS));
+        verifyNoInteractions(logistics);
+    }
+
+    @Test
+    void knownBusinessRejectionIsRecordedAsTerminal() {
+        var result = new ReservationResult(ReservationResult.Status.REJECTED, null, "Insufficient inventory");
+        var rejected = new Mission(missionId, attemptId, NAME, FUEL_UNITS, Mission.Status.REJECTED, result);
+        when(missions.createOrLoad(KEY, NAME, FUEL_UNITS)).thenReturn(pending);
+        when(missions.claimForMission(missionId)).thenReturn(Optional.of(claim));
+        when(logistics.reserve(pending)).thenReturn(result);
+        when(missions.recordResult(claim, result)).thenReturn(rejected);
+
+        assertEquals(rejected, service.createOrResume(KEY, NAME, FUEL_UNITS));
+    }
+
+    @Test
+    void transientFailureSchedulesReconciliation() {
+        var reconciling = new Mission(missionId, attemptId, NAME, FUEL_UNITS,
+                Mission.Status.PENDING_RECONCILIATION, null);
+        when(missions.createOrLoad(KEY, NAME, FUEL_UNITS)).thenReturn(pending);
+        when(missions.claimForMission(missionId)).thenReturn(Optional.of(claim));
+        when(logistics.reserve(pending))
+                .thenThrow(new LogisticsFailure(LogisticsFailure.Kind.TRANSIENT, "TRANSPORT", 0, null));
+        when(missions.recordFailure(eq(claim), eq("TRANSPORT"), anyInt())).thenReturn(reconciling);
+
+        assertEquals(reconciling, service.createOrResume(KEY, NAME, FUEL_UNITS));
+    }
+
+    @Test
+    void permanentFailurePausesAutomaticRecovery() {
+        var reconciling = new Mission(missionId, attemptId, NAME, FUEL_UNITS,
+                Mission.Status.PENDING_RECONCILIATION, null);
+        when(missions.createOrLoad(KEY, NAME, FUEL_UNITS)).thenReturn(pending);
+        when(missions.claimForMission(missionId)).thenReturn(Optional.of(claim));
+        when(logistics.reserve(pending))
+                .thenThrow(new LogisticsFailure(LogisticsFailure.Kind.PERMANENT, "HTTP_409", 0, null));
+        when(missions.recordFailure(claim, "HTTP_409", null)).thenReturn(reconciling);
+
+        assertEquals(reconciling, service.createOrResume(KEY, NAME, FUEL_UNITS));
+    }
+}
+```
+
+#### 4. Test the worker's bounded polling loop
+
+Create `services/mission-control/src/test/java/dev/projectms/missioncontrol/domain/PreparationRecoveryWorkerTests.java`.
+
+```java
+package dev.projectms.missioncontrol.domain;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class PreparationRecoveryWorkerTests {
+    @Mock MissionService missions;
+
+    @Test
+    void stopsWhenThereAreNoDueAttempts() {
+        when(missions.recoverNext()).thenReturn(true, false);
+        new PreparationRecoveryWorker(missions, 3).recoverPending();
+        verify(missions, times(2)).recoverNext();
+    }
+
+    @Test
+    void limitsTheNumberOfClaimsPerPoll() {
+        when(missions.recoverNext()).thenReturn(true);
+        new PreparationRecoveryWorker(missions, 3).recoverPending();
+        verify(missions, times(3)).recoverNext();
+    }
+}
+```
+
+#### 5. Exercise persistence, ownership, and recovery against PostgreSQL
+
+Replace `services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionServiceTests.java`.
+
+```java
+package dev.projectms.missioncontrol;
+
+import dev.projectms.missioncontrol.client.LogisticsClient;
+import dev.projectms.missioncontrol.client.LogisticsFailure;
+import dev.projectms.missioncontrol.domain.Mission;
+import dev.projectms.missioncontrol.domain.MissionService;
+import dev.projectms.missioncontrol.domain.dto.ReservationResult;
+import dev.projectms.missioncontrol.persistence.MissionRepository;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@SpringBootTest(properties = "projectms.recovery.enabled=false")
+@Import(PostgresTestConfiguration.class)
+class MissionServiceTests {
+    @Autowired MissionService missions;
+    @Autowired MissionRepository repository;
+    @Autowired JdbcTemplate jdbc;
+    @MockitoBean LogisticsClient logistics;
+
+    private final String key = "test-" + UUID.randomUUID();
+    private final ReservationResult reserved =
+            new ReservationResult(ReservationResult.Status.RESERVED, UUID.randomUUID(), null);
+
+    @AfterEach
+    void cleanUp() {
+        jdbc.update("delete from mission_control.missions where idempotency_key = ?", key);
+    }
+
+    @Test
+    void concurrentRequestsShareOneMissionAndOneRemoteCall() throws Exception {
+        when(logistics.reserve(any(Mission.class))).thenReturn(reserved);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var start = new CountDownLatch(1);
+            var first = executor.submit(() -> {
+                start.await();
+                return missions.createOrResume(key, "Lunar Survey", 10);
+            });
+            var second = executor.submit(() -> {
+                start.await();
+                return missions.createOrResume(key, "Lunar Survey", 10);
+            });
+
+            start.countDown();
+            Mission a = first.get(10, TimeUnit.SECONDS);
+            Mission b = second.get(10, TimeUnit.SECONDS);
+
+            assertEquals(a.missionId(), b.missionId());
+            assertEquals(a.preparationAttemptId(), b.preparationAttemptId());
+            assertEquals(Mission.Status.RESOURCES_RESERVED,
+                    missions.findById(a.missionId()).orElseThrow().status());
+
+            assertEquals(1, jdbc.queryForObject("""
+                    select count(*) from mission_control.missions m
+                    join mission_control.preparation_attempts a on a.mission_id = m.mission_id
+                    where m.idempotency_key = ?
+                    """, Integer.class, key));
+            verify(logistics, times(1)).reserve(any(Mission.class));
+        }
+    }
+
+    @Test
+    void sameKeyWithDifferentPayloadConflicts() {
+        var rejected = new ReservationResult(ReservationResult.Status.REJECTED, null, "Insufficient inventory");
+        when(logistics.reserve(any(Mission.class))).thenReturn(rejected);
+
+        Mission saved = missions.createOrResume(key, "Lunar Survey", 10);
+        assertEquals(Mission.Status.REJECTED, saved.status());
+        assertEquals(saved, missions.createOrResume(key, "Lunar Survey", 10));
+        assertThrows(MissionService.IdempotencyConflictException.class,
+                () -> missions.createOrResume(key, "Lunar Survey", 20));
+        verify(logistics, times(1)).reserve(any(Mission.class));
+    }
+
+    @Test
+    void manualReplayResumesTheSameAttempt() {
+        when(logistics.reserve(any(Mission.class))).thenThrow(transientFailure()).thenReturn(reserved);
+
+        Mission pending = missions.createOrResume(key, "Lunar Survey", 10);
+        assertEquals(Mission.Status.PENDING_RECONCILIATION, pending.status());
+        assertEquals(pending, missions.findById(pending.missionId()).orElseThrow());
+
+        assertRecovered(pending, missions.createOrResume(key, "Lunar Survey", 10));
+    }
+
+    @Test
+    void workerResumesDuePendingReconciliationWithoutAnotherPost() {
+        when(logistics.reserve(any(Mission.class))).thenThrow(transientFailure()).thenReturn(reserved);
+
+        Mission pending = missions.createOrResume(key, "Lunar Survey", 10);
+        makeDue(pending.missionId());
+        assertTrue(missions.recoverNext());
+
+        assertRecovered(pending, missions.findById(pending.missionId()).orElseThrow());
+        assertFalse(missions.recoverNext());
+    }
+
+    @Test
+    void workerAlsoRecoversIntentCommittedBeforeTheFirstHttpCall() {
+        Mission pending = repository.createOrLoad(key, "Lunar Survey", 10);
+        makeDue(pending.missionId());
+        when(logistics.reserve(pending)).thenReturn(reserved);
+
+        assertTrue(missions.recoverNext());
+        assertRecovered(pending, repository.findById(pending.missionId()).orElseThrow());
+    }
+
+    @Test
+    void expiredLeaseCanBeClaimedAgainAndStaleWritesAreIgnored() {
+        Mission pending = repository.createOrLoad(key, "Lunar Survey", 10);
+        var first = repository.claimForMission(pending.missionId()).orElseThrow();
+        assertTrue(repository.claimForMission(pending.missionId()).isEmpty());
+
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set lease_until = clock_timestamp() - interval '1 second',
+                    next_retry_at = clock_timestamp() - interval '1 second'
+                where mission_id = ?
+                """, pending.missionId());
+
+        var current = repository.claimNext().orElseThrow();
+        assertNotEquals(first.token(), current.token());
+        assertEquals(first.mission().preparationAttemptId(), current.mission().preparationAttemptId());
+
+        assertEquals(pending, repository.recordFailure(first, "TRANSPORT", 1));
+        assertEquals(current.token(), jdbc.queryForObject("""
+                select lease_token from mission_control.preparation_attempts where mission_id = ?
+                """, UUID.class, pending.missionId()));
+
+        Mission confirmed = repository.recordResult(current, reserved);
+        assertRecovered(pending, confirmed);
+        assertEquals(confirmed, repository.recordFailure(first, "TRANSPORT", 1));
+    }
+
+    @Test
+    void permanentFailurePausesWorkerButManualReplayRemainsPossible() {
+        when(logistics.reserve(any(Mission.class)))
+                .thenThrow(new LogisticsFailure(LogisticsFailure.Kind.PERMANENT, "HTTP_409", 0, null))
+                .thenReturn(reserved);
+
+        Mission pending = missions.createOrResume(key, "Lunar Survey", 10);
+        assertEquals(Mission.Status.PENDING_RECONCILIATION, pending.status());
+        assertTrue(paused(pending.missionId()));
+        assertFalse(missions.recoverNext());
+        assertRecovered(pending, missions.createOrResume(key, "Lunar Survey", 10));
+    }
+
+    @Test
+    void exhaustedRecoveryBudgetRemainsPendingAndPausesAutomaticWork() {
+        Mission pending = repository.createOrLoad(key, "Lunar Survey", 10);
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set failed_rounds = 7, next_retry_at = clock_timestamp() - interval '1 second'
+                where mission_id = ?
+                """, pending.missionId());
+        when(logistics.reserve(any(Mission.class))).thenThrow(transientFailure());
+
+        assertTrue(missions.recoverNext());
+        assertEquals(Mission.Status.PENDING_RECONCILIATION,
+                repository.findById(pending.missionId()).orElseThrow().status());
+        assertTrue(paused(pending.missionId()));
+        assertFalse(missions.recoverNext());
+    }
+
+    private void assertRecovered(Mission pending, Mission recovered) {
+        assertEquals(pending.missionId(), recovered.missionId());
+        assertEquals(pending.preparationAttemptId(), recovered.preparationAttemptId());
+        assertEquals(Mission.Status.RESOURCES_RESERVED, recovered.status());
+        assertEquals(reserved, recovered.reservationResult());
+    }
+
+    private void makeDue(UUID missionId) {
+        jdbc.update("""
+                update mission_control.preparation_attempts
+                set next_retry_at = clock_timestamp() - interval '1 second'
+                where mission_id = ?
+                """, missionId);
+    }
+
+    private boolean paused(UUID missionId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                select next_retry_at is null from mission_control.preparation_attempts where mission_id = ?
+                """, Boolean.class, missionId));
+    }
+
+    private LogisticsFailure transientFailure() {
+        return new LogisticsFailure(LogisticsFailure.Kind.TRANSIENT, "TRANSPORT", 0, null);
+    }
+}
+```
+
+The scheduled worker is disabled in this test context, and `recoverNext()` is called deliberately. A test makes its own attempt due or expired with SQL, so no wall-clock waiting or shared execution order is required. The concurrent POST test checks identical mission and attempt IDs plus one actual client call. A concurrent response can legitimately return a pending mission before the owning caller records the terminal outcome.
+
+In `services/mission-control/src/test/java/dev/projectms/missioncontrol/MissionControlApplicationTests.java`, use the following annotations and retain the existing `contextLoads()` test.
+
+```java
+@SpringBootTest(properties = "projectms.recovery.enabled=false")
+@Import(PostgresTestConfiguration.class)
+class MissionControlApplicationTests {
+    @Test
+    void contextLoads() {
+    }
+}
+```
+
+The existing Mission Control MVC tests and all Logistics tests from M1 remain applicable. From the corresponding service directories, run the focused client tests and then both complete JUnit suites.
+
+```powershell
+.\gradlew.bat test --tests '*LogisticsResilienceTests' --tests '*LogisticsClientTests'
+.\gradlew.bat test
+```
+
+Run the first command in Mission Control. Run the second command independently in each service.
+
+### 5.7 Extend the end-to-end verification for automatic recovery
+
+The M1 script `tests/mvp/verify_workflow.py` already starts both runnable JARs, a disposable PostgreSQL container, and a test-only delay proxy. Extend it to exercise the real M2 worker and inline retry. The following edits are in the order they appear in the existing script. Keep the rest of the script, including its cleanup and all M1 validation and resource-ownership checks.
+
+#### Make the isolated service launcher configurable
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+def start_service(java, jar, port, db_port, schema, log_path, logistics_url=None):
+```
+
+With the following.
+
+```python
+def start_service(java, jar, port, db_port, schema, log_path, logistics_url=None,
+                  *, recovery_enabled=False, retry_attempts=1):
+```
+
+#### Pass explicit recovery and retry settings to the test process
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+    if logistics_url:
+        args.extend([f"--projectms.logistics.base-url={logistics_url}",
+                     "--projectms.logistics.connect-timeout-ms=1000",
+                     "--projectms.logistics.read-timeout-ms=3000"])
+```
+
+With the following.
+
+```python
+    if logistics_url:
+        args.extend([f"--projectms.logistics.base-url={logistics_url}",
+                     "--projectms.logistics.connect-timeout-ms=1000",
+                     "--projectms.logistics.read-timeout-ms=3000",
+                     f"--projectms.logistics.retry-max-attempts={retry_attempts}",
+                     f"--projectms.recovery.enabled={str(recovery_enabled).lower()}"])
+```
+
+#### Validate both migrations
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            for schema in ("mission_control", "logistics"):
+                check(sql(container_name, f"select version from {schema}.flyway_schema_history where success") == "1",
+                      f"Expected V1 applied in {schema}")
+            print("PASS: both services start independently, apply Flyway V1, and serve Swagger/OpenAPI")
+```
+
+With the following.
+
+```python
+            for schema, expected in (("mission_control", ["1", "2"]), ("logistics", ["1"])):
+                versions = sql(container_name, f"""
+                    select version from {schema}.flyway_schema_history
+                    where success and version is not null order by installed_rank
+                    """).splitlines()
+                check(versions == expected, f"Unexpected migrations in {schema}: {versions}")
+            print("PASS: both services start, migrate, and serve Swagger/OpenAPI")
+```
+
+#### Add bounded GET polling
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            def get_mission(mission_id):
+                return expect(request("GET", f"{mission_url}/missions/{mission_id}"), 200)
+```
+
+With the following.
+
+```python
+            def get_mission(mission_id):
+                return expect(request("GET", f"{mission_url}/missions/{mission_id}"), 200)
+
+            def wait_for_terminal(mission_id):
+                wait_until_ready(
+                    lambda: get_mission(mission_id)["status"] in ("RESOURCES_RESERVED", "REJECTED"),
+                    f"mission {mission_id} to reach a terminal state", timeout=40,
+                )
+                return get_mission(mission_id)
+```
+
+#### Allow the concurrent API caller to receive its pending state
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            a, b = concurrent_calls(lambda: post(concurrent_key), lambda: post(concurrent_key))
+            a, b = expect(a, 201), expect(b, 201)
+            check(a == b and a["status"] == "RESOURCES_RESERVED" and stock() == 80 and mission_count() == 3,
+                  "Concurrent replays did not converge")
+            check(bool(reservation_for(a["preparationAttemptId"])), "No reservation for concurrent mission")
+```
+
+With the following.
+
+```python
+            a, b = concurrent_calls(lambda: post(concurrent_key), lambda: post(concurrent_key))
+            check(a[0] in (201, 202) and b[0] in (201, 202), "Unexpected concurrent POST status")
+            first, second = a[2], b[2]
+            check(first["missionId"] == second["missionId"]
+                  and first["preparationAttemptId"] == second["preparationAttemptId"],
+                  "Concurrent POSTs used different identities")
+            saved = wait_for_terminal(first["missionId"])
+            check(saved["status"] == "RESOURCES_RESERVED" and stock() == 80 and mission_count() == 3,
+                  "Concurrent replays did not converge")
+            check(bool(reservation_for(saved["preparationAttemptId"])), "No reservation for concurrent mission")
+```
+
+#### Enable the worker for the stopped-Logistics scenario
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            stop_service(logistics_process)
+            logistics_process = None
+            unavailable_key = str(uuid.uuid4())
+```
+
+With the following.
+
+```python
+            stop_service(mission_process)
+            mission_process = start_service(java, mission_jar, mission_port, db_port, "mission_control",
+                                             logs / "mission-worker.log", logistics_url, recovery_enabled=True)
+            stop_service(logistics_process)
+            logistics_process = None
+            unavailable_key = str(uuid.uuid4())
+```
+
+#### Wait for automatic recovery after Logistics restarts
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            recovered = expect(post(unavailable_key), 201)
+```
+
+With the following.
+
+```python
+            recovered = wait_for_terminal(pending["missionId"])
+```
+
+#### Verify that Mission Control resumes after a lost reply and restart
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            mission_process = start_service(java, mission_jar, mission_port, db_port, "mission_control",
+                                             logs / "mission-restarted.log", logistics_url)
+            recovered = expect(post(lost_reply_key), 201)
+```
+
+With the following.
+
+```python
+            mission_process = start_service(java, mission_jar, mission_port, db_port, "mission_control",
+                                             logs / "mission-restarted.log", logistics_url, recovery_enabled=True)
+            recovered = wait_for_terminal(pending["missionId"])
+```
+
+#### Verify an inline retry and a bounded burst
+
+Replace this block in `tests/mvp/verify_workflow.py`.
+
+```python
+            print("All MVP cross-process checks passed.")
+```
+
+With the following.
+
+```python
+            stop_service(mission_process)
+            mission_process = None
+            with DelayedReplyProxy(logistics_url) as proxy:
+                mission_process = start_service(java, mission_jar, mission_port, db_port, "mission_control",
+                                                 logs / "mission-inline-retry.log", proxy.url, retry_attempts=3)
+                confirmed = expect(post(str(uuid.uuid4())), 201)
+                check(proxy.received_result.is_set() and confirmed["status"] == "RESOURCES_RESERVED"
+                      and reservation_for(confirmed["preparationAttemptId"])
+                      == confirmed["reservationResult"]["reservationId"]
+                      and stock() == 50 and mission_count() == 6,
+                      "Inline retry did not recover the committed reservation")
+                stop_service(mission_process)
+                mission_process = None
+            print("PASS: slow response after commit recovered by bounded inline retry")
+
+            mission_process = start_service(java, mission_jar, mission_port, db_port, "mission_control",
+                                             logs / "mission-burst.log", logistics_url, recovery_enabled=True)
+
+            def create_under_load(index):
+                began = time.monotonic()
+                response = post(str(uuid.uuid4()), 1, f"Burst survey {index}")
+                elapsed = (time.monotonic() - began) * 1000
+                check(response[0] in (201, 202), f"Unexpected burst response {response[0]}")
+                return response[2]["missionId"], elapsed
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
+                burst = list(executor.map(create_under_load, range(12)))
+            for mission_id, _ in burst:
+                check(wait_for_terminal(mission_id)["status"] == "RESOURCES_RESERVED",
+                      "Burst mission did not recover")
+
+            check(stock() == 38 and mission_count() == 18, "Burst changed inventory incorrectly")
+            durations = sorted(elapsed for _, elapsed in burst)
+            p95 = durations[(95 * len(durations) + 99) // 100 - 1]
+            active_calls = []
+            for line in (logs / "mission-burst.log").read_text(encoding="utf-8").splitlines():
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "activeCalls" in record:
+                    active_calls.append(int(record["activeCalls"]))
+            check(active_calls and max(active_calls) <= 8, "Configured call limit was exceeded")
+            print(f"PASS: burst; p95 POST={p95:.0f} ms, observed maximum active calls={max(active_calls)}")
+            print("All M1 and M2 cross-process checks passed.")
+```
+
+For the two existing recovery scenario success messages, use `PASS: stopped Logistics, bounded failure, automatic worker recovery` and `PASS: reply lost after commit, pending lookup, Mission Control restart and automatic recovery`. These scenarios now use GET polling to await the worker instead of sending a new POST.
+
+The service launcher defaults to a single inline HTTP attempt and disables the background worker for the early M1 contract cases. These are isolated test settings. The stopped-Logistics scenario and the restarted Mission Control scenario explicitly enable automatic recovery. The lost-response proxy forwards a real reservation, obtains its committed reply, then delays that reply beyond the read timeout. The first test uses one inline attempt to create a pending state deliberately. The later inline-retry test allows three attempts to verify that the same delayed response can be recovered synchronously.
+
+Build and run the cross-process check from the repository root. Docker must be running. Use Java 25 to launch the application JARs.
+
+```powershell
+.\services\mission-control\gradlew.bat -p services\mission-control bootJar
+.\services\logistics\gradlew.bat -p services\logistics bootJar
+python tests/mvp/verify_workflow.py
+```
+
+If the default Java executable is an earlier JDK, pass the path to the Java 25 executable with `--java`. This is the same isolated test harness as in M1. Its temporary database and application processes are removed when the test finishes.
+
+### 5.8 Observe, measure, and complete M2
+
+For manual inspection, restart Mission Control against the existing development database so Flyway applies V2. Keep any existing missions. Start Logistics and Mission Control using [section 4.4](#44-run-both-services). Flyway updates the schema in place.
+
+Use Swagger at <http://localhost:8081/swagger-ui.html>. Create a new mission with a fresh idempotency key and stop Logistics while intentionally creating another mission. A pending response contains a `Location` header and a mission ID. Restart Logistics within the automatic recovery budget and look up that same mission with GET, without repeating the POST. The worker should advance the saved attempt to a known terminal outcome.
+
+To inspect the recovery schedule, run these read-only queries in IntelliJ or Supabase Studio.
+
+```sql
+select m.mission_id, m.idempotency_key, a.preparation_attempt_id,
+       a.status, a.failed_rounds, a.next_retry_at, a.last_failure,
+       a.lease_token, a.lease_until
+from mission_control.missions m
+join mission_control.preparation_attempts a on a.mission_id = m.mission_id
+order by a.next_retry_at nulls last;
+
+select status, count(*)
+from mission_control.preparation_attempts
+group by status;
+
+select count(*) as paused_pending_attempts
+from mission_control.preparation_attempts
+where status in ('PENDING', 'PENDING_RECONCILIATION')
+  and next_retry_at is null;
+```
+
+When a row is paused, inspect `last_failure` and the correlated service logs. After correcting the underlying problem, repeat the original POST with its original idempotency key and payload. The same attempt identity is required.
+
+The updated cross-process script runs a burst of 12 distinct mission requests, observes the final state of every mission, and reports p95 POST latency and the observed maximum of the outbound concurrency samples. The configured permit limit is eight per Mission Control process. A burst can return pending responses, which should subsequently converge through the worker. Compare the output before and after tuning `max-concurrent-calls`. The duration is specific to your development machine, and the sampled maximum can be lower than the configured capacity if calls finish quickly.
+
+| Observation | Questions to answer |
+| --- | --- |
+| Retry events | Did the client preserve the attempt ID and wait between transient failures? |
+| Circuit transitions | Did repeated failures open the circuit? Did healthy probes close it? |
+| `activeCalls` and p95 POST time | Did the bulkhead limit remote work? How did the burst affect caller latency? |
+| `failed_rounds` and `next_retry_at` | Is the backlog observable? Does it decrease as Logistics recovers? |
+| Lease token and expiry | Can another worker safely resume a row when its original owner disappears? |
+| Mission and attempt IDs in both services' JSON logs | Can you correlate the whole preparation round across services? |
+| Final reservation and available balance | Did every intended operation have at most one reservation effect? |
+
+**Acceptance criteria:**
+
+- Both service builds and all M1 and M2 JUnit tests pass independently.
+- All existing M1 contract, validation, replay, and concurrency cases pass.
+- Each inline retry uses the original preparation attempt ID and unchanged payload. The retry count and delays are bounded.
+- Confirmed business rejection, malformed replies, and permanent HTTP conflicts have the documented distinct behavior.
+- Repeated transient or slow calls open the circuit, denied calls defer work, and healthy half-open probes can restore availability.
+- Concurrent callers and workers can share one database safely. Expired claims are reclaimable, and stale tokens cannot overwrite a newer claim or terminal result.
+- Due attempts recover automatically, including an intent committed before its first HTTP request, a stopped Logistics service, and a response lost after Logistics commits.
+- Restarting Mission Control preserves the mission, lease metadata, and original reservation identity. Recovery converges to one committed reservation effect.
+- A paused unknown outcome remains queryable and manually recoverable. Automatic retry budgets and minimum delays are respected.
+- The burst test respects the outbound permit limit and verifies inventory after all pending work finishes.
+- The database connection pool and database transaction timeouts are configured, and the HTTP wait is outside local database transactions.
+- The test databases and test processes are disposable, and manual development data is preserved.
+
+Verify all these cases before proceeding to Weather Simulator at M3. The next service introduces a read-only dependency, allowing us to compare its failure handling with the state-changing fuel reservation.
 
 ## 6. M3 — Weather Simulator as a Third Service
 
